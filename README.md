@@ -12,4 +12,3 @@ Demo-effect examples written in AmiBlitz3 (`.ab3` sources).
 | `plasmacube.ab3` | Plasma-textured cube |
 | `plasmacube_flat.ab3` | Plasma cube, flat version |
 
-Prebuilt AmigaOS executables are in `build/`.
