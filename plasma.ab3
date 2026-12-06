@@ -1,0 +1,473 @@
+; XTRA
+; Embedded .xtra Header
+; 
+; General Info
+; -------------------------------------------------------
+; ExePath         = "RAM:"
+; ExeFile         = "Prog.exe"
+; CreateIcon      = 0
+; Residents       = ""
+; 
+; Compiler
+; -------------------------------------------------------
+; StringBuffer    = 10240
+; MakeSmallest    = 0
+; FuncOptimize    = 0
+; Version         = 0.0.0
+; NumberOfBuilds  = 0
+; 
+; Debugger
+; -------------------------------------------------------
+; CliArgs         = ""
+; StackSize       = 32768
+; RuntimeDebug    = 1
+; DebugInfo       = 0
+; CreateDbgFile   = 0
+; OverflowCheck   = 1
+; AssemblerCheck  = 0
+; InterruptCheck  = 1
+; AutoRun         = 1
+; 
+; Editor
+; -------------------------------------------------------
+; CursorLine      = 1
+; CursorColumn    = 1
+; LabelSearch     = ""
+; LabelRemark     = 0
+; LabelAll        = 0
+; LabelCase       = 0
+; LabelPosition   = 0
+; 
+; Blitz Objects
+; -------------------------------------------------------
+; Max File        = 5
+; Max GadgetList  = 5
+; Max Shape       = 100
+; Max MenuList    = 5
+; Max IntuiFont   = 5
+; Max BlitzFont   = 4
+; Max Bank        = 5
+; Max GTList      = 20
+; Max IconInfo    = 1
+; Max MUIObject   = 50
+; Max AsyncReq    = 4
+; Max GTMenuList  = 5
+; Max Console     = 5
+; Max TCPSock     = 5
+; Max Tape        = 5
+; Max TagList     = 5
+; Max Database    = 16
+; Max BitMap      = 10
+; Max Screen      = 5
+; Max Palette     = 32
+; Max Window      = 20
+; Max Sound       = 10
+; Max MedModule   = 8
+; Max Buffer      = 10
+; Max Queue       = 10
+; Max Sprite      = 20
+; Max Module      = 5
+; Max Slice       = 10
+; Max CopList     = 10
+; Max PTModule    = 5
+; Max Anim        = 10
+; Max NChunky     = 50
+; Max Chunky      = 20
+; Max Stencil     = 5
+; Max XBSound     = 10
+; Max Page        = 4
+; /XTRA
+; ---------------------------------------------------------------
+; Copper chunky plasma - AmiBlitz 3
+;
+;  - our own copper list: on every scanline a WAIT, then 40 MOVEs
+;    to COLOR00. One MOVE takes 8 lores pixels -> 40 x 8 = 320.
+;  - cells are 8 x #CELLH pixels (8x4: 40 x 64 cells)
+;  - the CPU (asm) writes only the first line of every cell row,
+;    the blitter copies it to the other lines of the row
+;  - two copper lists: one is shown while the other is built
+;  - plasma = wave(x) + wave(y) + wave(x+y) + rings(x,y),
+;    looked up in a 256 entry colour cycle that also rotates
+;  - rings: a precalculated table twice the screen size holding
+;    wave(distance to its centre); a moving window into it makes
+;    the ring centre drift over the screen
+;  - colours: black -> dark blue -> light turquoise and back
+;  - border blanking (ECS/AGA), so colours don't bleed into the border
+;
+;  Left mouse button exits.
+; ---------------------------------------------------------------
+WBStartup
+
+DEFTYPE .l
+
+#SINES    = 1024          ; entries per full circle
+#SINMASK  = #SINES - 1
+#COSOFF   = #SINES / 4    ; cos(a) = sin(a + 90 deg)
+
+#WIDTH    = 320
+#HEIGHT   = 256
+
+#COLS     = 40            ; cells per row (= MOVEs per line)
+#CELLH    = 4             ; lines per cell row (divides 256: 1,2,4,8,..)
+#ROWS     = #HEIGHT / #CELLH   ; cell rows
+
+#TOPLINE  = $2C           ; first display line (PAL)
+#CHPOS    = $3C           ; copper WAIT horizontal position, adjust to
+                          ; line the cells up with the display window
+
+; copper list layout (bytes)
+#HDRINSTR  = 16                        ; MOVEs in the header
+#LINEBYTES = (1 + #COLS + 1) * 4       ; WAIT + 40 MOVEs + 1 extra = 168
+#LISTBYTES = #HDRINSTR * 4 + #HEIGHT * #LINEBYTES + 4
+
+#SHOWTIME = 1             ; 1 = print raster lines used per frame
+
+; ---------------------------------------------------------------
+; Blitter: copy the first line of every cell row to the other
+; lines of the row. Only the 40 MOVEs are copied, never the WAITs
+; (they hold the line number) or the extra instruction at the end.
+;
+; Blit k copies line (row * #CELLH) -> line (row * #CELLH + k) for
+; all rows at once. Each is split into a left and a right half of
+; 40 words, because OCS blits are at most 64 words wide.
+;
+;   src     = first MOVE of line 0
+;   copies  = #CELLH - 1 (must be >= 1)
+;   modulo  = #CELLH * #LINEBYTES - 80   (A and D)
+;   bsize   = #ROWS << 6 | 40
+;   lbytes  = #LINEBYTES
+; ---------------------------------------------------------------
+Statement CopyRows{src.l, copies.l, modulo.l, bsize.l, lbytes.l}
+  ; d0 = src, d1 = copies, d2 = modulo, d3 = bltsize, d4 = line bytes
+  MOVEM.l d2-d6,-(a7)
+  LEA $DFF000,a1
+
+  BTST #6,2(a1)
+cr_w0:
+  BTST #6,2(a1)
+  BNE cr_w0
+  MOVE.l #$09F00000,$40(a1)   ; BLTCON0: USEA USED, D=A / BLTCON1: 0
+  MOVE.l #$FFFFFFFF,$44(a1)   ; BLTAFWM + BLTALWM
+  MOVE.w d2,$64(a1)           ; BLTAMOD
+  MOVE.w d2,$66(a1)           ; BLTDMOD
+
+  MOVE.l d0,d5
+  ADD.l d4,d5                 ; d5 = destination: line 1
+  SUBQ.w #1,d1                ; DBRA counter
+
+cr_loop:
+  ; left half
+cr_w1:
+  BTST #6,2(a1)
+  BNE cr_w1
+  MOVE.l d0,$50(a1)           ; BLTAPT
+  MOVE.l d5,$54(a1)           ; BLTDPT
+  MOVE.w d3,$58(a1)           ; BLTSIZE: go!
+
+  ; right half
+  MOVE.l d0,d6
+  ADD.l #80,d6
+  MOVE.l d5,d2
+  ADD.l #80,d2
+cr_w2:
+  BTST #6,2(a1)
+  BNE cr_w2
+  MOVE.l d6,$50(a1)
+  MOVE.l d2,$54(a1)
+  MOVE.w d3,$58(a1)
+
+  ADD.l d4,d5                 ; next line inside the cell row
+  DBRA d1,cr_loop
+
+  MOVEM.l (a7)+,d2-d6
+  AsmExit
+End Statement
+
+; ---------------------------------------------------------------
+; Plasma inner loop: write the colour of every cell into the first
+; line of its cell row.
+;   colour(c, r) = cpal( wx(c) + wy(r) + wd(c + r) + ring(c, r) )
+; All tables hold byte offsets into cpal (value * 2), the colour
+; cycle offset is already added into wy.
+;
+;   dest   = value word of the first MOVE of line 0
+;   rowinf = (#ROWS - 1) << 16 | (#CELLH * #LINEBYTES - 160)
+;            (row count, and the bytes to skip to the next row)
+;   tabp   = wx(0..39), directly followed by wd(0..)
+;   wyp    = wy(0..)
+;   ringp  = ring table at the window position (80 words per row)
+;   palp   = cpal
+;
+; a6 is used as an extra pointer (saved and restored).
+; ---------------------------------------------------------------
+Statement APlasma{dest.l, rowinf.l, tabp.l, wyp.l, ringp.l, palp.l}
+  ; d0 = dest, d1 = rowinf, d2 = wx/wd, d3 = wy, d4 = ring, d5 = cpal
+  MOVEM.l d2-d7/a2-a3/a6,-(a7)
+  MOVEA.l d0,a0               ; a0 = copper list, value word
+  MOVEA.l d5,a3               ; a3 = cpal
+  MOVEA.l d4,a6               ; a6 = ring table window
+  MOVE.l d2,d4
+  ADD.l #80,d4                ; d4 = wd(0), right behind wx(0..39)
+  MOVE.l d1,d7
+  SWAP d7                     ; d7 = rows - 1
+  AND.l #$FFFF,d1             ; d1 = skip to next row
+
+ap_row:
+  MOVEA.l d3,a1
+  MOVE.w (a1),d6              ; d6 = wy(r) (+ colour offset)
+  ADDQ.l #2,d3
+  MOVEA.l d2,a1               ; a1 = wx(0)
+  MOVEA.l d4,a2               ; a2 = wd(r)
+  ADDQ.l #2,d4
+  MOVEQ #39,d5                ; 40 columns
+
+ap_col:
+  MOVE.w (a1)+,d0
+  ADD.w (a2)+,d0
+  ADD.w (a6)+,d0
+  ADD.w d6,d0
+  AND.w #$01FE,d0             ; 256 entries * 2 bytes
+  MOVE.w 0(a3,d0.w),(a0)      ; colour -> MOVE value word
+  ADDQ.l #4,a0                ; next MOVE
+  DBRA d5,ap_col
+
+  ADDA.l d1,a0                ; first MOVE of the next cell row
+  LEA 80(a6),a6               ; ring table is 80 words wide
+  DBRA d7,ap_row
+
+  MOVEM.l (a7)+,d2-d7/a2-a3/a6
+  AsmExit
+End Statement
+
+; Wait until the blitter is idle.
+Statement BlitWait{}
+  LEA $DFF000,a1
+  BTST #6,2(a1)
+bw_wait:
+  BTST #6,2(a1)
+  BNE bw_wait
+  AsmExit
+End Statement
+
+; Write one copper instruction (2 words), return the next address.
+; Done in asm: Poke.w is signed and would trip the overflow check
+; on words like $FFFE.
+Function.l CopIns{a.l, w1.l, w2.l}
+  ; d0 = address, d1 = first word, d2 = second word
+  MOVEA.l d0,a0
+  MOVE.w d1,(a0)+
+  MOVE.w d2,(a0)+
+  MOVE.l a0,d0                ; result: next address
+  AsmExit
+End Function
+
+; Write a word to a hardware register (unsigned, no overflow check).
+Statement APokeW{a.l, value.l}
+  ; d0 = address, d1 = value
+  MOVEA.l d0,a0
+  MOVE.w d1,(a0)
+  AsmExit
+End Statement
+
+; ---------------------------------------------------------------
+; Tables
+; ---------------------------------------------------------------
+; wave table: 0..63, so four waves add up to 0..252.
+; Stored * 2: the asm loop uses the sum directly as a byte offset
+; into the word table cpal.
+Dim wave.w(#SINMASK)
+For i = 0 To #SINMASK
+  w = 32 + Sin(i * 2 * Pi / #SINES) * 31
+  wave(i) = w * 2
+Next
+
+; colour cycle: 256 entries, 12 bit colours.
+; Goes black -> dark blue -> light turquoise and back the same way,
+; so the cycle has no seam where it wraps around.
+#C1R = 0                           ; dark blue
+#C1G = 2
+#C1B = 7
+#C2R = 8                           ; light turquoise
+#C2G = 15
+#C2B = 14
+
+Dim cpal.w(255)
+For i = 0 To 255
+  u.f = (1 - Cos(i * 2 * Pi / 256)) / 2      ; 0 -> 1 -> 0, smooth
+  If u < 0.5
+    fz.f = u * 2                             ; black -> dark blue
+    rf.f = #C1R * fz
+    gf.f = #C1G * fz
+    bf.f = #C1B * fz
+  Else
+    fz.f = (u - 0.5) * 2                     ; dark blue -> turquoise
+    rf.f = #C1R + (#C2R - #C1R) * fz
+    gf.f = #C1G + (#C2G - #C1G) * fz
+    bf.f = #C1B + (#C2B - #C1B) * fz
+  EndIf
+  rr = rf + 0.5 : gg = gf + 0.5 : bb = bf + 0.5
+  cpal(i) = rr * 256 + gg * 16 + bb
+Next
+
+; ring table: 2 * #COLS x 2 * #ROWS cells, wave(distance from the
+; middle). Distance in pixels (cells are 8 x #CELLH), one ring
+; every #RINGLEN pixels.
+#RINGLEN = 80
+#RINGW   = #COLS * 2
+#RINGH   = #ROWS * 2
+Dim ring.w(#RINGW * #RINGH - 1)
+For y = 0 To #RINGH - 1
+  For x = 0 To #RINGW - 1
+    dx.f = (x - #COLS) * 8
+    dy.f = (y - #ROWS) * #CELLH
+    dist.f = Sqr(dx * dx + dy * dy)
+    ring(y * #RINGW + x) = wave(Int(dist * #SINES / #RINGLEN) AND #SINMASK)
+  Next
+Next
+
+; per frame tables
+;  wxd(0..39)        wave over x
+;  wxd(40..)         wave over x+y   (asm expects it right behind wx)
+Dim wxd.w(#COLS + #COLS + #ROWS - 2)
+Dim wy.w(#ROWS - 1)                ; wave over y + colour offset
+
+; constant parameters for the asm routines
+rowinf  = (#ROWS - 1) * 65536 + (#CELLH * #LINEBYTES - #COLS * 4)
+cmodulo = #CELLH * #LINEBYTES - 80
+cbsize  = #ROWS * 64 + 40
+
+; ---------------------------------------------------------------
+; Display memory
+; ---------------------------------------------------------------
+BitMap 0, #WIDTH, #HEIGHT, 1       ; only for the timing text
+Use BitMap 0 : Cls
+plane = Peek.l(Addr BitMap(0) + 8)
+
+; two copper lists in chip ram
+InitBank 0, #LISTBYTES, 2
+InitBank 1, #LISTBYTES, 2
+
+Dim clist(1)                       ; copper list start
+Dim cfirst(1)                      ; first MOVE of line 0
+
+For b = 0 To 1
+  a = Bank(b)
+  clist(b) = a
+
+  ; --- header: display setup ---
+  a = CopIns{a, $1FC, $0000}        ; FMODE: OCS fetch
+  a = CopIns{a, $100, $1201}        ; BPLCON0: 1 plane, colour, ECSENA
+  a = CopIns{a, $102, $0000}        ; BPLCON1
+  a = CopIns{a, $104, $0000}        ; BPLCON2
+  a = CopIns{a, $106, $0C20}        ; BPLCON3: border blank
+  a = CopIns{a, $10C, $0011}        ; BPLCON4
+  a = CopIns{a, $08E, $2C81}        ; DIWSTRT
+  a = CopIns{a, $090, $2CC1}        ; DIWSTOP
+  a = CopIns{a, $092, $0038}        ; DDFSTRT
+  a = CopIns{a, $094, $00D0}        ; DDFSTOP
+  a = CopIns{a, $108, $0000}        ; BPL1MOD
+  a = CopIns{a, $10A, $0000}        ; BPL2MOD
+  a = CopIns{a, $0E0, (plane ASR 16) AND $FFFF}   ; BPL1PTH
+  a = CopIns{a, $0E2, plane AND $FFFF}            ; BPL1PTL
+  a = CopIns{a, $180, $0000}        ; COLOR00
+  a = CopIns{a, $182, $0FFF}        ; COLOR01: text
+
+  cfirst(b) = a + 4
+
+  ; --- one block per scanline ---
+  For l = 0 To #HEIGHT - 1
+    vp = (#TOPLINE + l) AND $FF
+
+    a = CopIns{a, vp * 256 + #CHPOS + 1, $FFFE}   ; WAIT line vp, hpos #CHPOS
+
+    For c = 0 To #COLS - 1
+      a = CopIns{a, $180, $0000}
+    Next
+
+    If #TOPLINE + l = $FF
+      ; last line before 256: wait for its end, so the WAITs
+      ; for the lines 256+ (which only see the low 8 bits) work
+      a = CopIns{a, $FFDF, $FFFE}
+    Else
+      a = CopIns{a, $1FE, $0000}    ; NOP, keeps every line 168 bytes
+    EndIf
+  Next
+
+  a = CopIns{a, $FFFF, $FFFE}      ; end of list
+Next
+
+; ---------------------------------------------------------------
+; Go
+; ---------------------------------------------------------------
+VWait 20
+BLITZ
+
+APokeW{$DFF096, $0020}              ; DMACON: sprites off
+APokeW{$DFF096, $83C0}              ; DMACON: master, bitplanes, copper, blitter on
+Poke.l $DFF080, clist(0)           ; COP1LC
+Poke.w $DFF088, 0                  ; COPJMP1
+
+BitMapOutput 0
+
+cur = 0                            ; list shown this frame
+t = 0
+
+; ---------------------------------------------------------------
+; Main loop
+; ---------------------------------------------------------------
+While (Joyb(0) AND 1) = 0
+
+  VWait
+  ; show the list we finished last frame (restarting the copper in
+  ; the vertical blank is safe, and works no matter what Blitz does)
+  Poke.l $DFF080, clist(cur)
+  Poke.w $DFF088, 0
+  cur = 1 - cur                    ; build into the other one
+
+  t0 = VPos
+  t = t + 1
+
+  ; --- the three waves for this frame ---
+  ph1 = t * 7
+  ph2 = -t * 5
+  ph3 = t * 3
+  For c = 0 To #COLS - 1
+    wxd(c) = wave((c * 24 + ph1) AND #SINMASK)
+  Next
+  po = ((t * 2) AND 255) * 2        ; colour cycle offset (byte offset)
+  For r = 0 To #ROWS - 1
+    wy(r) = wave((r * 16 + ph2) AND #SINMASK) + po
+  Next
+  For d = 0 To #COLS + #ROWS - 2
+    wxd(#COLS + d) = wave((d * 10 + ph3) AND #SINMASK)
+  Next
+
+  ; --- ring centre: window position in the ring table ---
+  ; (wave is 0..126, scaled to 0..#COLS-1 and 0..#ROWS-1)
+  ox = wave((t * 4) AND #SINMASK) * #COLS / 127
+  oy = wave((t * 6 + 200) AND #SINMASK) * #ROWS / 127
+  ringp = &ring(0) + (oy * #RINGW + ox) * 2
+
+  ; --- write the first line of every cell row (asm) ---
+  APlasma{cfirst(cur) + 2, rowinf, &wxd(0), &wy(0), ringp, &cpal(0)}
+
+  t1 = VPos
+
+  ; --- blitter fills the other lines of every cell row ---
+  If #CELLH > 1
+    CopyRows{cfirst(cur), #CELLH - 1, cmodulo, cbsize, #LINEBYTES}
+  EndIf
+  BlitWait{}
+
+  t2 = VPos
+
+  If #SHOWTIME
+    tc = t1 - t0 : If tc < 0 Then tc = tc + 313
+    tb = t2 - t1 : If tb < 0 Then tb = tb + 313
+    Locate 1, 1
+    Print tc, " ", tb, "   "
+  EndIf
+
+Wend
+
+End

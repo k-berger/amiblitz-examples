@@ -1,0 +1,800 @@
+; XTRA
+; Embedded .xtra Header
+; 
+; General Info
+; -------------------------------------------------------
+; ExePath         = "RAM:"
+; ExeFile         = "Prog.exe"
+; CreateIcon      = 0
+; Residents       = ""
+; 
+; Compiler
+; -------------------------------------------------------
+; StringBuffer    = 10240
+; MakeSmallest    = 0
+; FuncOptimize    = 0
+; Version         = 0.0.0
+; NumberOfBuilds  = 0
+; 
+; Debugger
+; -------------------------------------------------------
+; CliArgs         = ""
+; StackSize       = 32768
+; RuntimeDebug    = 1
+; DebugInfo       = 0
+; CreateDbgFile   = 0
+; OverflowCheck   = 1
+; AssemblerCheck  = 0
+; InterruptCheck  = 1
+; AutoRun         = 1
+; 
+; Editor
+; -------------------------------------------------------
+; CursorLine      = 1
+; CursorColumn    = 1
+; LabelSearch     = ""
+; LabelRemark     = 0
+; LabelAll        = 0
+; LabelCase       = 0
+; LabelPosition   = 0
+; 
+; Blitz Objects
+; -------------------------------------------------------
+; Max File        = 5
+; Max GadgetList  = 5
+; Max Shape       = 100
+; Max MenuList    = 5
+; Max IntuiFont   = 5
+; Max BlitzFont   = 4
+; Max Bank        = 5
+; Max GTList      = 20
+; Max IconInfo    = 1
+; Max MUIObject   = 50
+; Max AsyncReq    = 4
+; Max GTMenuList  = 5
+; Max Console     = 5
+; Max TCPSock     = 5
+; Max Tape        = 5
+; Max TagList     = 5
+; Max Database    = 16
+; Max BitMap      = 10
+; Max Screen      = 5
+; Max Palette     = 32
+; Max Window      = 20
+; Max Sound       = 10
+; Max MedModule   = 8
+; Max Buffer      = 10
+; Max Queue       = 10
+; Max Sprite      = 20
+; Max Module      = 5
+; Max Slice       = 10
+; Max CopList     = 10
+; Max PTModule    = 5
+; Max Anim        = 10
+; Max NChunky     = 50
+; Max Chunky      = 20
+; Max Stencil     = 5
+; Max XBSound     = 10
+; Max Page        = 4
+; /XTRA
+; ---------------------------------------------------------------
+; Rotating 3D vector cube, Gouraud shaded with the blitter
+; AmiBlitz 3
+;
+;  - fixed point math, double buffered, Blitz mode, 5 bitplanes
+;  - lighting: point light in front of the cube (#LX, #LY, #LZ),
+;    brightness per corner = face normal . direction to the light
+;  - per face, a linear brightness function q(x,y) on screen is
+;    fitted through 3 corners. Its lines of equal brightness are
+;    straight and parallel, so every face is a stack of bands.
+;  - colours 1..31 are ONE shade ramp used by all faces,
+;    the band with brightness q gets colour 1 + q / 16384
+;    (q = brightness * 31, so q runs 0 .. 31 * 16384)
+;  - drawing = the XOR fill trick of cube.ab3, generalised:
+;      every boundary piece between two regions is XOR drawn
+;      (one dot per line, top pixel skipped) into the bitplanes
+;      where the colours on its two sides differ:
+;        * band lines inside a face:   c XOR c+1
+;        * cube edges, cut at the band crossings of both faces:
+;          colour of face A XOR colour of face B (0 = outside)
+;      then ONE blitter fill per bitplane.
+;
+;  Left mouse button exits.
+;  Top left shows raster lines used:  math  drawing
+; ---------------------------------------------------------------
+WBStartup
+
+DEFTYPE .l
+
+#SINES    = 1024          ; entries per full circle
+#SINMASK  = #SINES - 1
+#COSOFF   = #SINES / 4    ; cos(a) = sin(a + 90 deg)
+#FIX      = 14            ; fixed point shift, 1.0 = 16384
+
+#SIZE     = 50            ; half edge length of the cube
+#DIST     = 256           ; distance of the cube from the eye
+#FOV      = 200           ; projection scale
+#CX       = 160           ; screen centre
+#CY       = 128
+
+#WIDTH    = 320
+#HEIGHT   = 256
+#BPR      = #WIDTH / 8    ; bytes per bitplane row (FillLineM assumes 40)
+#PLANES   = 5
+
+#NSH      = 31            ; shades (colours 1..31)
+#NLEV     = #NSH - 1      ; band boundaries per face (levels 1..30)
+#QUNIT    = 16384         ; q units per shade
+
+; point light, in rotated cube space (eye at 0,0,0, cube at z=#DIST)
+#LX       = -90
+#LY       = -90
+#LZ       = 60
+
+#MAXBP    = 64            ; max band crossings per cube edge
+
+#SHOWTIME = 1             ; 1 = print raster lines used per frame
+
+; ---------------------------------------------------------------
+; Blitter routines (inline 68000 asm)
+;
+; Blitz passes statement parameters in d0..d5.
+; Every routine waits for the blitter before touching registers,
+; and returns right after starting its blit.
+; ---------------------------------------------------------------
+
+; Wait until the blitter is idle.
+Statement BlitWait{}
+  LEA $DFF000,a1
+  BTST #6,2(a1)               ; dummy read (old Agnus quirk)
+bw_wait:
+  BTST #6,2(a1)               ; DMACONR bit 14: BBUSY
+  BNE bw_wait
+  AsmExit
+End Statement
+
+; Clear a rectangle of one bitplane.
+;   wl = first word column, nwords = width in words
+Statement BlitClear{plane.l, wl.l, ytop.l, nwords.l, nrows.l, bpr.l}
+  ; d0 = plane, d1 = wl, d2 = ytop, d3 = nwords, d4 = nrows, d5 = bpr
+  MOVEM.l d2-d7,-(a7)
+  LEA $DFF000,a1
+  MOVEA.l d0,a0
+  MULU d5,d2
+  ADDA.l d2,a0                ; + ytop * bpr
+  ADD.w d1,d1
+  ADDA.w d1,a0                ; + wl * 2
+  MOVE.w d3,d6
+  ADD.w d6,d6
+  SUB.w d6,d5                 ; d5 = modulo = bpr - words*2
+  LSL.w #6,d4
+  OR.w d3,d4                  ; d4 = BLTSIZE
+  BTST #6,2(a1)
+bc_wait:
+  BTST #6,2(a1)
+  BNE bc_wait
+  MOVE.l #$01000000,$40(a1)   ; BLTCON0: USED only, minterm 0 / BLTCON1: 0
+  MOVE.l a0,$54(a1)           ; BLTDPT
+  MOVE.w d5,$66(a1)           ; BLTDMOD
+  MOVE.w d4,$58(a1)           ; BLTSIZE: go!
+  MOVEM.l (a7)+,d2-d7
+  AsmExit
+End Statement
+
+; Fill a rectangle of one bitplane (descending, exclusive fill).
+Statement BlitFill{plane.l, wl.l, ytop.l, nwords.l, nrows.l, bpr.l}
+  ; d0 = plane, d1 = wl, d2 = ytop, d3 = nwords, d4 = nrows, d5 = bpr
+  MOVEM.l d2-d7,-(a7)
+  LEA $DFF000,a1
+  MOVEA.l d0,a0
+  ; descending mode starts at the last word of the last row
+  MOVE.w d2,d6
+  ADD.w d4,d6
+  SUBQ.w #1,d6                ; bottom row
+  MULU d5,d6
+  ADDA.l d6,a0
+  MOVE.w d1,d6
+  ADD.w d3,d6
+  SUBQ.w #1,d6                ; last word column
+  ADD.w d6,d6
+  ADDA.w d6,a0
+  MOVE.w d3,d6
+  ADD.w d6,d6
+  SUB.w d6,d5                 ; d5 = modulo = bpr - words*2
+  LSL.w #6,d4
+  OR.w d3,d4                  ; d4 = BLTSIZE
+  BTST #6,2(a1)
+bf_wait:
+  BTST #6,2(a1)
+  BNE bf_wait
+  MOVE.l #$09F00012,$40(a1)   ; BLTCON0: USEA USED, D=A / BLTCON1: EFE DESC
+  MOVE.l #$FFFFFFFF,$44(a1)   ; BLTAFWM + BLTALWM
+  MOVE.l a0,$50(a1)           ; BLTAPT
+  MOVE.l a0,$54(a1)           ; BLTDPT
+  MOVE.w d5,$64(a1)           ; BLTAMOD
+  MOVE.w d5,$66(a1)           ; BLTDMOD
+  MOVE.w d4,$58(a1)           ; BLTSIZE: go!
+  MOVEM.l (a7)+,d2-d7
+  AsmExit
+End Statement
+
+; Set the registers that are the same for every line.
+; Call once per frame before the first FillLineM.
+Statement BlitLineInit{bpr.l}
+  ; d0 = bytes per row
+  LEA $DFF000,a1
+  BTST #6,2(a1)
+bi_wait:
+  BTST #6,2(a1)
+  BNE bi_wait
+  MOVE.w #$8000,$74(a1)       ; BLTADAT: single pixel
+  MOVE.w #$FFFF,$72(a1)       ; BLTBDAT: solid line pattern
+  MOVE.l #$FFFFFFFF,$44(a1)   ; BLTAFWM + BLTALWM
+  MOVE.w d0,$60(a1)           ; BLTCMOD
+  MOVE.w d0,$66(a1)           ; BLTDMOD
+  AsmExit
+End Statement
+
+; Draw one fill outline into several bitplanes at once.
+;   ptab = address of the bitplane pointer table (5 longs)
+;   mask = bit p set -> draw into bitplane p
+; Same rules as FillLine in cube.ab3:
+;  - XOR, one dot per line, always drawn top to bottom
+;  - top pixel pre-inverted by the CPU (so it stays unchanged)
+;  - horizontal lines are skipped
+; Everything is computed once, then one blit per plane in the mask.
+; Bytes per row is fixed at 40 (MULU #40).
+; a6 is used as a pointer (saved and restored).
+Statement FillLineM{ptab.l, mask.l, x1.l, y1.l, x2.l, y2.l}
+  ; d0 = ptab, d1 = mask, d2 = x1, d3 = y1, d4 = x2, d5 = y2
+  MOVEM.l d2-d7/a2-a3/a6,-(a7)
+  LEA $DFF000,a1
+  MOVEA.l d0,a3               ; a3 = plane table
+
+  CMP.w d3,d5
+  BEQ fm_done                 ; horizontal: nothing to draw
+  BGT fm_down                 ; already top to bottom
+  EXG d2,d4
+  EXG d3,d5
+fm_down:
+  ; d2 = x1, d3 = y1, d4 = x2, d5 = y2
+  MOVE.w d4,d6
+  SUB.w d2,d6                 ; d6 = dx (any sign)
+  SUB.w d3,d5                 ; d5 = dy (> 0)
+
+  ; offsets from the plane start
+  MULU #40,d3                 ; d3 = y1 * 40
+  MOVEQ #0,d4
+  MOVE.w d2,d4
+  LSR.w #3,d4                 ; d4 = x1 / 8
+  MOVEA.l d3,a2
+  ADDA.l d4,a2                ; a2 = byte of the first pixel
+  AND.w #$FFFE,d4
+  ADD.l d4,d3
+  MOVEA.l d3,a0               ; a0 = word of the first pixel
+
+  ; BLTCON0 = (x1 AND 15) << 12 | USEA USEC USED | minterm $4A (XOR)
+  MOVE.w d2,d0
+  AND.w #15,d0
+  ROR.w #4,d0
+  OR.w #$0B4A,d0
+
+  NOT.w d2                    ; d2 = bit for BCHG: 7 - (x1 AND 7)
+
+  ; |dx|, remember sign in d3
+  MOVEQ #0,d3
+  TST.w d6
+  BPL fm_dxpos
+  NEG.w d6
+  MOVEQ #1,d3
+fm_dxpos:
+
+  ; octant: dy is always positive here
+  CMP.w d5,d6
+  BGE fm_xmajor
+
+  ; y major: always down, sometimes left/right
+  EXG d5,d6                   ; d6 = dmax (dy), d5 = dmin (|dx|)
+  MOVEQ #3,d7                 ; SING + LINE
+  TST.w d3
+  BEQ fm_octok
+  OR.w #8,d7                  ; SUL: sometimes left
+  BRA fm_octok
+
+fm_xmajor:
+  ; x major: always left/right, sometimes down
+  ; d6 = dmax (|dx|), d5 = dmin (dy)
+  MOVEQ #19,d7                ; SUD + SING + LINE
+  TST.w d3
+  BEQ fm_octok
+  OR.w #4,d7                  ; AUL: always left
+
+fm_octok:
+  LSL.w #2,d5                 ; d5 = 4*dmin
+  MOVE.w d5,d4                ; d4 = BLTBMOD
+  ADD.w d6,d6                 ; d6 = 2*dmax
+  MOVE.w d5,d3
+  SUB.w d6,d3                 ; d3 = 4*dmin - 2*dmax   -> BLTAPTL
+  BPL fm_nosign
+  OR.w #$40,d7                ; SIGN
+fm_nosign:
+  SUB.w d6,d5
+  SUB.w d6,d5                 ; d5 = 4*dmin - 4*dmax   -> BLTAMOD
+  LSL.w #5,d6
+  ADD.w #66,d6                ; d6 = (dmax+1) << 6 | 2 -> BLTSIZE
+  EXT.l d3
+
+  ; d0 = BLTCON0, d7 = BLTCON1, d3 = APT, d4 = BMOD, d5 = AMOD,
+  ; d6 = BLTSIZE, d2 = pixel bit, a0 = word offset, a2 = byte offset
+fm_plane:
+  MOVEA.l (a3)+,a6            ; next bitplane
+  LSR.w #1,d1                 ; its mask bit -> carry
+  BCC fm_skip
+
+  BTST #6,2(a1)
+fm_wait:
+  BTST #6,2(a1)
+  BNE fm_wait
+
+  BCHG d2,0(a6,a2.l)          ; pre-invert first pixel (blitter is idle)
+  ADDA.l a0,a6                ; word of the first pixel
+
+  MOVE.w d0,$40(a1)           ; BLTCON0
+  MOVE.w d7,$42(a1)           ; BLTCON1
+  MOVE.l a6,$48(a1)           ; BLTCPT
+  MOVE.l a6,$54(a1)           ; BLTDPT
+  MOVE.l d3,$50(a1)           ; BLTAPT
+  MOVE.w d4,$62(a1)           ; BLTBMOD
+  MOVE.w d5,$64(a1)           ; BLTAMOD
+  MOVE.w d6,$58(a1)           ; BLTSIZE: go!
+
+fm_skip:
+  TST.w d1
+  BNE fm_plane                ; more planes in the mask
+
+fm_done:
+  MOVEM.l (a7)+,d2-d7/a2-a3/a6
+  AsmExit
+End Statement
+
+; ---------------------------------------------------------------
+; Sine table (cos read via offset, so table is 1.25 circles long)
+; ---------------------------------------------------------------
+Dim sn.w(#SINES + #COSOFF)
+For i = 0 To #SINES + #COSOFF
+  sn(i) = Sin(i * 2 * Pi / #SINES) * 16384
+Next
+
+; ---------------------------------------------------------------
+; Object data
+; ---------------------------------------------------------------
+Dim vx(7), vy(7), vz(7)      ; model vertices
+Dim sx(7), sy(7)             ; projected screen x/y
+Dim lnx(7), lny(7), lnz(7)   ; per vertex: direction to the light (* 16384)
+Dim e1(11), e2(11)           ; edge list (vertex index pairs)
+Dim ef1(11), ef2(11)         ; the two faces sharing each edge
+Dim fv(5,3)                  ; faces: 4 vertex indices each
+Dim fe(5,3)                  ; faces: 4 edge indices each (built below)
+Dim fc(5)                    ; face axis: 1 = z, 2 = y, 3 = x
+Dim fvis(5)                  ; face visible this frame
+Dim fcr(5)                   ; face 2D cross product (twice the area)
+Dim qf(5,7)                  ; brightness q of face f at vertex v
+
+; band crossings on the cube edges (both faces' crossings mixed)
+Dim bpn(11)                  ; count
+Dim bpt(11, #MAXBP - 1)      ; position along the edge e1->e2, 0..1024
+Dim bpx(11, #MAXBP - 1), bpy(11, #MAXBP - 1)
+
+; band lines per face: the 2 crossings of each level
+Dim lcn(5, #NLEV)
+Dim lx1(5, #NLEV), ly1(5, #NLEV), lx2(5, #NLEV), ly2(5, #NLEV)
+
+Restore cubeverts
+For i = 0 To 7
+  Read vx(i), vy(i), vz(i)
+  vx(i) = vx(i) * #SIZE
+  vy(i) = vy(i) * #SIZE
+  vz(i) = vz(i) * #SIZE
+Next
+
+Restore cubeedges
+For i = 0 To 11
+  Read e1(i), e2(i)
+  ef1(i) = -1 : ef2(i) = -1
+Next
+
+; Faces are listed clockwise as seen from outside (screen y points
+; down), so a face is visible when its projected winding is clockwise.
+Restore cubefaces
+For f = 0 To 5
+  Read fv(f,0), fv(f,1), fv(f,2), fv(f,3), fc(f)
+Next
+
+; edge index for every side of every face, and the faces per edge
+For f = 0 To 5
+  For k = 0 To 3
+    a = fv(f, k)
+    b = fv(f, (k + 1) AND 3)
+    For e = 0 To 11
+      If e1(e) = a AND e2(e) = b Then fe(f, k) = e
+      If e1(e) = b AND e2(e) = a Then fe(f, k) = e
+    Next
+    e = fe(f, k)
+    If ef1(e) < 0
+      ef1(e) = f
+    Else
+      ef2(e) = f
+    EndIf
+  Next
+Next
+
+; ---------------------------------------------------------------
+; Display: 320x256, 5 bitplanes, double buffered
+; ---------------------------------------------------------------
+BitMap 0, #WIDTH, #HEIGHT, #PLANES
+BitMap 1, #WIDTH, #HEIGHT, #PLANES
+Use BitMap 0 : Cls
+Use BitMap 1 : Cls
+
+; bitplane pointers, 5 per buffer, buffer b starts at ptab(b * 5)
+; (Blitz bitmaps start with an OS BitMap struct, planes at offset 8)
+Dim ptab(2 * #PLANES - 1)
+For i = 0 To 1
+  For p = 0 To #PLANES - 1
+    ptab(i * #PLANES + p) = Peek.l(Addr BitMap(i) + 8 + p * 4)
+  Next
+Next
+
+; bounding box drawn into each buffer (to clear it next time)
+Dim bwl(1), btop(1), bwords(1), bheight(1)
+
+VWait 20
+BLITZ
+
+InitCopList 0, 44, #HEIGHT, $10005, 8, 32, 0
+InitPalette 0, 32
+
+; colour 0: background, 1..31: one shade ramp for all faces
+; ambient + diffuse * base colour, plus a highlight at the top
+AGAPalRGB 0, 0, 0, 0, 24
+baser.f = 1.00 : baseg.f = 0.62 : baseb.f = 0.18    ; gold
+amb.f   = 0.15
+spec.f  = 0.55
+For k = 1 To #NSH
+  dd.f = k - 1
+  dd   = dd / (#NSH - 1)
+  df.f = amb + (1 - amb) * dd
+  sp.f = spec * dd ^ 12
+  rs.f = (df * baser + sp) * 255
+  gs.f = (df * baseg + sp) * 255
+  bs.f = (df * baseb + sp) * 255
+  If rs > 255 Then rs = 255
+  If gs > 255 Then gs = 255
+  If bs > 255 Then bs = 255
+  AGAPalRGB 0, k, rs, gs, bs
+Next
+
+CreateDisplay 0
+DisplayPalette 0, 0
+DisplayBitMap 0, 0
+
+db = 1                             ; buffer we draw into
+ax = 0 : ay = 0 : az = 0           ; rotation angles (0..1023)
+
+; ---------------------------------------------------------------
+; Main loop
+; ---------------------------------------------------------------
+While (Joyb(0) AND 1) = 0
+
+  VWait
+  DisplayBitMap 0, db              ; show what we finished last frame
+  db = 1 - db
+  Use BitMap db
+  pt = &ptab(db * #PLANES)         ; plane table of this buffer
+
+  t0 = VPos
+
+  ; --- clear what we drew into this buffer 2 frames ago ---
+  If bheight(db) > 0
+    For p = 0 To #PLANES - 1
+      BlitClear{ptab(db * #PLANES + p), bwl(db), btop(db), bwords(db), bheight(db), #BPR}
+    Next
+  EndIf
+
+  ; --- advance angles ---
+  ax = (ax + 3) AND #SINMASK
+  ay = (ay + 5) AND #SINMASK
+  az = (az + 2) AND #SINMASK
+
+  sa = sn(ax) : ca = sn(ax + #COSOFF)
+  sb = sn(ay) : cb = sn(ay + #COSOFF)
+  sc = sn(az) : cc = sn(az + #COSOFF)
+
+  ; --- rotation matrix  R = Rz * Ry * Rx  (fixed point) ---
+  sbsa = (sb * sa) ASR #FIX
+  sbca = (sb * ca) ASR #FIX
+
+  m11 = (cc * cb) ASR #FIX
+  m12 = (cc * sbsa - sc * ca) ASR #FIX
+  m13 = (cc * sbca + sc * sa) ASR #FIX
+
+  m21 = (sc * cb) ASR #FIX
+  m22 = (sc * sbsa + cc * ca) ASR #FIX
+  m23 = (sc * sbca - cc * sa) ASR #FIX
+
+  m31 = -sb
+  m32 = (cb * sa) ASR #FIX
+  m33 = (cb * ca) ASR #FIX
+
+  ; --- rotate + project vertices, light directions, bounding box ---
+  xmin = #WIDTH : xmax = 0 : ymin = #HEIGHT : ymax = 0
+
+  For i = 0 To 7
+    x = vx(i) : y = vy(i) : z = vz(i)
+
+    rx = (m11 * x + m12 * y + m13 * z) ASR #FIX
+    ry = (m21 * x + m22 * y + m23 * z) ASR #FIX
+    rz = ((m31 * x + m32 * y + m33 * z) ASR #FIX) + #DIST
+
+    ; normalised direction from the corner to the light
+    lx = #LX - rx : ly = #LY - ry : lz = #LZ - rz
+    llen.f = Sqr(lx * lx + ly * ly + lz * lz)
+    lnx(i) = lx * 16384 / llen
+    lny(i) = ly * 16384 / llen
+    lnz(i) = lz * 16384 / llen
+
+    x = #CX + (rx * #FOV) / rz
+    y = #CY + (ry * #FOV) / rz
+    sx(i) = x : sy(i) = y
+
+    If x < xmin Then xmin = x
+    If x > xmax Then xmax = x
+    If y < ymin Then ymin = y
+    If y > ymax Then ymax = y
+  Next
+
+  ; never let the blitter touch memory outside the bitmap
+  If xmin < 0 Then xmin = 0
+  If ymin < 0 Then ymin = 0
+  If xmax > #WIDTH - 1 Then xmax = #WIDTH - 1
+  If ymax > #HEIGHT - 1 Then ymax = #HEIGHT - 1
+
+  wl = xmin ASR 4
+  fwords = (xmax ASR 4) - wl + 1
+  fheight = ymax - ymin + 1
+
+  bwl(db) = wl : btop(db) = ymin
+  bwords(db) = fwords : bheight(db) = fheight
+
+  ; --- back face culling ---
+  For f = 0 To 5
+    v0 = fv(f,0) : v1 = fv(f,1) : v2 = fv(f,2)
+    cr = (sx(v1) - sx(v0)) * (sy(v2) - sy(v0)) - (sy(v1) - sy(v0)) * (sx(v2) - sx(v0))
+    fcr(f) = cr
+    fvis(f) = 0
+    If cr > 0 Then fvis(f) = 1
+  Next
+
+  ; --- brightness function per visible face ---
+  For f = 0 To 5
+    If fvis(f)
+      ; rotated face normal = matrix column of the face's axis
+      Select fc(f)
+        Case 1
+          nx = m13 : ny = m23 : nz = m33
+        Case 2
+          nx = m12 : ny = m22 : nz = m32
+        Default
+          nx = m11 : ny = m21 : nz = m31
+      End Select
+      ; the visible face of the pair points towards the eye (z < 0)
+      If nz > 0
+        nx = -nx : ny = -ny : nz = -nz
+      EndIf
+
+      ; q = brightness * 31 at 3 corners (0 .. 31 * 16384)
+      v0 = fv(f,0) : v1 = fv(f,1) : v2 = fv(f,2)
+      q0 = (nx * lnx(v0) + ny * lny(v0) + nz * lnz(v0)) ASR #FIX
+      q1 = (nx * lnx(v1) + ny * lny(v1) + nz * lnz(v1)) ASR #FIX
+      q2 = (nx * lnx(v2) + ny * lny(v2) + nz * lnz(v2)) ASR #FIX
+      If q0 < 0 Then q0 = 0
+      If q1 < 0 Then q1 = 0
+      If q2 < 0 Then q2 = 0
+      q0 = q0 * #NSH : q1 = q1 * #NSH : q2 = q2 * #NSH
+
+      ; linear fit  q(x,y) = q0 + ga * (x - x0) + gb * (y - y0)
+      ; (a face seen nearly edge-on gets one flat shade)
+      ga = 0 : gb = 0
+      If fcr(f) > 256
+        dx1 = sx(v1) - sx(v0) : dy1 = sy(v1) - sy(v0)
+        dx2 = sx(v2) - sx(v0) : dy2 = sy(v2) - sy(v0)
+        ga = ((q1 - q0) * dy2 - (q2 - q0) * dy1) / fcr(f)
+        gb = (dx1 * (q2 - q0) - dx2 * (q1 - q0)) / fcr(f)
+      EndIf
+
+      ; q at all 4 corners from the same function, made odd so a
+      ; corner never lies exactly on a band boundary (multiple of
+      ; 16384): every band line then crosses the outline twice
+      For k = 0 To 3
+        v = fv(f,k)
+        q = q0 + ga * (sx(v) - sx(v0)) + gb * (sy(v) - sy(v0))
+        ; keep q in a safe range, so (level - q) * 1024 fits a long
+        If q < -4 * #QUNIT Then q = -4 * #QUNIT
+        If q > (#NSH + 4) * #QUNIT Then q = (#NSH + 4) * #QUNIT
+        qf(f, v) = q OR 1
+      Next
+    EndIf
+  Next
+
+  ; --- band crossings on the face outlines ---
+  For e = 0 To 11 : bpn(e) = 0 : Next
+
+  For f = 0 To 5
+    If fvis(f)
+      For c = 1 To #NLEV : lcn(f, c) = 0 : Next
+
+      For k = 0 To 3
+        e = fe(f,k)
+        a = e1(e) : b = e2(e)              ; always measured e1 -> e2
+        qa = qf(f,a) : qb = qf(f,b)
+        If qa < qb
+          lo = qa : hi = qb
+        Else
+          lo = qb : hi = qa
+        EndIf
+        c1 = (lo ASR 14) + 1 : If c1 < 1 Then c1 = 1
+        c2 = hi ASR 14       : If c2 > #NLEV Then c2 = #NLEV
+
+        If c1 <= c2
+          For c = c1 To c2
+            ; level c * 16384 crosses this edge at tt (0..1024)
+            tt = ((c * #QUNIT - qa) * 1024) / (qb - qa)
+            px = sx(a) + ((sx(b) - sx(a)) * tt) / 1024
+            py = sy(a) + ((sy(b) - sy(a)) * tt) / 1024
+
+            n = bpn(e)
+            If n < #MAXBP
+              bpt(e,n) = tt : bpx(e,n) = px : bpy(e,n) = py
+              bpn(e) = n + 1
+            EndIf
+
+            m = lcn(f,c)
+            If m = 0
+              lx1(f,c) = px : ly1(f,c) = py
+            Else
+              lx2(f,c) = px : ly2(f,c) = py
+            EndIf
+            lcn(f,c) = m + 1
+          Next
+        EndIf
+      Next
+    EndIf
+  Next
+
+  t1 = VPos
+
+  BlitLineInit{#BPR}
+
+  ; --- band lines: colour c on one side, c+1 on the other ---
+  For f = 0 To 5
+    If fvis(f)
+      For c = 1 To #NLEV
+        If lcn(f,c) = 2
+          mk = (c OR (c + 1)) - (c AND (c + 1))     ; c XOR c+1
+          FillLineM{pt, mk, lx1(f,c), ly1(f,c), lx2(f,c), ly2(f,c)}
+        EndIf
+      Next
+    EndIf
+  Next
+
+  ; --- cube edges, cut at all band crossings of both faces ---
+  For e = 0 To 11
+    fa = ef1(e) : fb = ef2(e)
+    If fvis(fa) OR fvis(fb)
+      n = bpn(e)
+
+      ; sort the crossings along the edge (insertion sort)
+      If n > 1
+        For i = 1 To n - 1
+          j = i
+          While j > 0
+            If bpt(e, j - 1) > bpt(e, j)
+              tmp = bpt(e, j) : bpt(e, j) = bpt(e, j - 1) : bpt(e, j - 1) = tmp
+              tmp = bpx(e, j) : bpx(e, j) = bpx(e, j - 1) : bpx(e, j - 1) = tmp
+              tmp = bpy(e, j) : bpy(e, j) = bpy(e, j - 1) : bpy(e, j - 1) = tmp
+              j = j - 1
+            Else
+              j = 0
+            EndIf
+          Wend
+        Next
+      EndIf
+
+      ; draw the pieces between the crossings
+      a = e1(e) : b = e2(e)
+      x0 = sx(a) : y0 = sy(a) : t0e = 0
+      For i = 0 To n
+        If i < n
+          x1 = bpx(e,i) : y1 = bpy(e,i) : t1e = bpt(e,i)
+        Else
+          x1 = sx(b) : y1 = sy(b) : t1e = 1024
+        EndIf
+        tmid = (t0e + t1e) / 2             ; middle of the piece
+
+        ; colour of each face along this piece (0 = not visible)
+        cola = 0
+        If fvis(fa)
+          q = qf(fa,a) + ((qf(fa,b) - qf(fa,a)) * tmid) / 1024
+          cola = 1 + (q ASR 14)
+          If cola < 1 Then cola = 1
+          If cola > #NSH Then cola = #NSH
+        EndIf
+        colb = 0
+        If fvis(fb)
+          q = qf(fb,a) + ((qf(fb,b) - qf(fb,a)) * tmid) / 1024
+          colb = 1 + (q ASR 14)
+          If colb < 1 Then colb = 1
+          If colb > #NSH Then colb = #NSH
+        EndIf
+
+        mk = (cola OR colb) - (cola AND colb)   ; cola XOR colb
+        If mk Then FillLineM{pt, mk, x0, y0, x1, y1}
+
+        x0 = x1 : y0 = y1 : t0e = t1e
+      Next
+    EndIf
+  Next
+
+  ; --- one fill per bitplane ---
+  For p = 0 To #PLANES - 1
+    BlitFill{ptab(db * #PLANES + p), wl, ymin, fwords, fheight, #BPR}
+  Next
+
+  ; wait for the last blit, so the timing is fair
+  BlitWait{}
+
+  t2 = VPos
+
+  If #SHOWTIME
+    tmath = t1 - t0 : If tmath < 0 Then tmath = tmath + 313
+    td = t2 - t1 : If td < 0 Then td = td + 313
+    ; clear the text area (it is outside the cube's bounding box)
+    For p = 0 To #PLANES - 1
+      BlitClear{ptab(db * #PLANES + p), 0, 0, 8, 20, #BPR}
+    Next
+    BlitWait{}
+    BitMapOutput db
+    Locate 1, 1
+    Print tmath, " ", td
+  EndIf
+
+Wend
+
+End
+
+; ---------------------------------------------------------------
+; Data
+; ---------------------------------------------------------------
+.cubeverts
+Data.l -1, -1, -1
+Data.l  1, -1, -1
+Data.l  1,  1, -1
+Data.l -1,  1, -1
+Data.l -1, -1,  1
+Data.l  1, -1,  1
+Data.l  1,  1,  1
+Data.l -1,  1,  1
+
+.cubeedges
+Data.l 0, 1,  1, 2,  2, 3,  3, 0     ; back face
+Data.l 4, 5,  5, 6,  6, 7,  7, 4     ; front face
+Data.l 0, 4,  1, 5,  2, 6,  3, 7     ; connecting edges
+
+; 4 vertices (clockwise from outside) + axis (1 = z, 2 = y, 3 = x)
+.cubefaces
+Data.l 0, 1, 2, 3,  1               ; z = -1
+Data.l 4, 7, 6, 5,  1               ; z = +1
+Data.l 0, 4, 5, 1,  2               ; y = -1
+Data.l 3, 2, 6, 7,  2               ; y = +1
+Data.l 0, 3, 7, 4,  3               ; x = -1
+Data.l 1, 5, 6, 2,  3               ; x = +1

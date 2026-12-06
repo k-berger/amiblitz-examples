@@ -1,0 +1,886 @@
+; XTRA
+; Embedded .xtra Header
+; 
+; General Info
+; -------------------------------------------------------
+; ExePath         = "RAM:"
+; ExeFile         = "Prog.exe"
+; CreateIcon      = 0
+; Residents       = ""
+; 
+; Compiler
+; -------------------------------------------------------
+; StringBuffer    = 10240
+; MakeSmallest    = 0
+; FuncOptimize    = 0
+; Version         = 0.0.0
+; NumberOfBuilds  = 1
+; 
+; Debugger
+; -------------------------------------------------------
+; CliArgs         = ""
+; StackSize       = 32768
+; RuntimeDebug    = 1
+; DebugInfo       = 0
+; CreateDbgFile   = 0
+; OverflowCheck   = 1
+; AssemblerCheck  = 0
+; InterruptCheck  = 1
+; AutoRun         = 1
+; 
+; Editor
+; -------------------------------------------------------
+; CursorLine      = 402
+; CursorColumn    = 1
+; LabelSearch     = ""
+; LabelRemark     = 0
+; LabelAll        = 0
+; LabelCase       = 0
+; LabelPosition   = 0
+; 
+; Blitz Objects
+; -------------------------------------------------------
+; Max File        = 5
+; Max GadgetList  = 5
+; Max Shape       = 100
+; Max MenuList    = 5
+; Max IntuiFont   = 5
+; Max BlitzFont   = 4
+; Max Bank        = 5
+; Max GTList      = 20
+; Max IconInfo    = 1
+; Max MUIObject   = 50
+; Max AsyncReq    = 4
+; Max GTMenuList  = 5
+; Max Console     = 5
+; Max TCPSock     = 5
+; Max Tape        = 5
+; Max TagList     = 5
+; Max Database    = 16
+; Max BitMap      = 10
+; Max Screen      = 5
+; Max Palette     = 32
+; Max Window      = 20
+; Max Sound       = 10
+; Max MedModule   = 8
+; Max Buffer      = 10
+; Max Queue       = 10
+; Max Sprite      = 20
+; Max Module      = 5
+; Max Slice       = 10
+; Max CopList     = 10
+; Max PTModule    = 5
+; Max Anim        = 10
+; Max NChunky     = 50
+; Max Chunky      = 20
+; Max Stencil     = 5
+; Max XBSound     = 10
+; Max Page        = 4
+; /XTRA
+; ---------------------------------------------------------------
+; Rotating 3D vector cube (blitter filled, shaded) - AmiBlitz 3
+;
+;  - fixed point math (1.0 = 16384), no floats in the main loop
+;  - one rotation matrix per frame, 9 muls per vertex (asm, 16 bit)
+;  - double buffered, Blitz mode
+;  - back face culling
+;  - FILL mode: faces filled with the blitter
+;      * opposite faces share a colour (never visible together),
+;        so 3 colours / 2 bitplanes are enough
+;      * edges are XOR drawn in one-dot-per-line mode into every
+;        plane where the face colour has a 1 bit
+;      * an edge between two visible faces is drawn only into the
+;        planes where their colours differ (c1 XOR c2)
+;      * then ONE blitter fill per bitplane over the bounding box
+;  - WIRE mode: hidden line wireframe with blitter lines
+;  - only the bounding box of the previous frame is cleared
+;
+;  Right mouse button toggles FILL / WIRE.
+;  Left mouse button exits.
+;  - palette shading (#SHADE = 1): light in front of the cube.
+;      * brightness of a face = z of its rotated normal. For the cube
+;        these are the 3rd matrix row: |m31| x faces (colour 3),
+;        |m32| y faces (colour 2), |m33| z faces (colour 1)
+;      * colours 1..3 are set from a precalculated shade table
+;      * colours are stored per buffer and set together with the
+;        buffer swap, so shading and picture always match
+;
+;  Top left shows raster lines used:  math  drawing
+; ---------------------------------------------------------------
+WBStartup
+
+DEFTYPE .l
+
+#SINES    = 1024          ; entries per full circle
+#SINMASK  = #SINES - 1
+#COSOFF   = #SINES / 4    ; cos(a) = sin(a + 90 deg)
+#FIX      = 14            ; fixed point shift, 1.0 = 16384
+
+#SIZE     = 50            ; half edge length of the cube
+#DIST     = 256           ; distance of the cube from the eye
+#FOV      = 200           ; projection scale
+#CX       = 160           ; screen centre
+#CY       = 128
+
+#WIDTH    = 320
+#HEIGHT   = 256
+#BPR      = #WIDTH / 8    ; bytes per bitplane row
+
+#SHOWTIME = 1             ; 1 = print raster lines used per frame
+#SHADE    = 1             ; 1 = palette shading in FILL mode
+
+#SHADES   = 64            ; shade table entries (brightness ASR 8)
+
+; ---------------------------------------------------------------
+; Blitter routines (inline 68000 asm)
+;
+; Blitz passes statement parameters in d0..d5.
+; a4-a6 belong to Blitz and are left alone; d2-d7/a2 are saved.
+; Every routine waits for the blitter before touching registers,
+; and returns right after starting its blit (no wait at the end),
+; so the CPU can carry on while the blitter works.
+; ---------------------------------------------------------------
+
+; Wait until the blitter is idle.
+Statement BlitWait{}
+  LEA $DFF000,a1
+  BTST #6,2(a1)               ; dummy read (old Agnus quirk)
+bw_wait:
+  BTST #6,2(a1)               ; DMACONR bit 14: BBUSY
+  BNE bw_wait
+  AsmExit
+End Statement
+
+; Clear a rectangle of one bitplane.
+;   wl = first word column, fwords = width in words
+Statement BlitClear{plane.l, wl.l, ytop.l, nwords.l, nrows.l, bpr.l}
+  ; d0 = plane, d1 = wl, d2 = ytop, d3 = nwords, d4 = nrows, d5 = bpr
+  MOVEM.l d2-d7,-(a7)
+  LEA $DFF000,a1
+  MOVEA.l d0,a0
+  MULU d5,d2
+  ADDA.l d2,a0                ; + ytop * bpr
+  ADD.w d1,d1
+  ADDA.w d1,a0                ; + wl * 2
+  MOVE.w d3,d6
+  ADD.w d6,d6
+  SUB.w d6,d5                 ; d5 = modulo = bpr - words*2
+  LSL.w #6,d4
+  OR.w d3,d4                  ; d4 = BLTSIZE
+  BTST #6,2(a1)
+bc_wait:
+  BTST #6,2(a1)
+  BNE bc_wait
+  MOVE.l #$01000000,$40(a1)   ; BLTCON0: USED only, minterm 0 / BLTCON1: 0
+  MOVE.l a0,$54(a1)           ; BLTDPT
+  MOVE.w d5,$66(a1)           ; BLTDMOD
+  MOVE.w d4,$58(a1)           ; BLTSIZE: go!
+  MOVEM.l (a7)+,d2-d7
+  AsmExit
+End Statement
+
+; Fill a rectangle of one bitplane (descending, exclusive fill).
+Statement BlitFill{plane.l, wl.l, ytop.l, nwords.l, nrows.l, bpr.l}
+  ; d0 = plane, d1 = wl, d2 = ytop, d3 = nwords, d4 = nrows, d5 = bpr
+  MOVEM.l d2-d7,-(a7)
+  LEA $DFF000,a1
+  MOVEA.l d0,a0
+  ; descending mode starts at the last word of the last row
+  MOVE.w d2,d6
+  ADD.w d4,d6
+  SUBQ.w #1,d6                ; bottom row
+  MULU d5,d6
+  ADDA.l d6,a0
+  MOVE.w d1,d6
+  ADD.w d3,d6
+  SUBQ.w #1,d6                ; last word column
+  ADD.w d6,d6
+  ADDA.w d6,a0
+  MOVE.w d3,d6
+  ADD.w d6,d6
+  SUB.w d6,d5                 ; d5 = modulo = bpr - words*2
+  LSL.w #6,d4
+  OR.w d3,d4                  ; d4 = BLTSIZE
+  BTST #6,2(a1)
+bf_wait:
+  BTST #6,2(a1)
+  BNE bf_wait
+  MOVE.l #$09F00012,$40(a1)   ; BLTCON0: USEA USED, D=A / BLTCON1: EFE DESC
+  MOVE.l #$FFFFFFFF,$44(a1)   ; BLTAFWM + BLTALWM
+  MOVE.l a0,$50(a1)           ; BLTAPT
+  MOVE.l a0,$54(a1)           ; BLTDPT
+  MOVE.w d5,$64(a1)           ; BLTAMOD
+  MOVE.w d5,$66(a1)           ; BLTDMOD
+  MOVE.w d4,$58(a1)           ; BLTSIZE: go!
+  MOVEM.l (a7)+,d2-d7
+  AsmExit
+End Statement
+
+; Set the registers that are the same for every line.
+; Call once per frame before the first BlitLine / FillLine
+; (clear, fill and Blitz' own blits change them).
+Statement BlitLineInit{bpr.l}
+  ; d0 = bytes per row
+  LEA $DFF000,a1
+  BTST #6,2(a1)
+bi_wait:
+  BTST #6,2(a1)
+  BNE bi_wait
+  MOVE.w #$8000,$74(a1)       ; BLTADAT: single pixel
+  MOVE.w #$FFFF,$72(a1)       ; BLTBDAT: solid line pattern
+  MOVE.l #$FFFFFFFF,$44(a1)   ; BLTAFWM + BLTALWM
+  MOVE.w d0,$60(a1)           ; BLTCMOD
+  MOVE.w d0,$66(a1)           ; BLTDMOD
+  AsmExit
+End Statement
+
+; Draw one line into one bitplane (OR mode) - for the wireframe.
+Statement BlitLine{plane.l, x1.l, y1.l, x2.l, y2.l, bpr.l}
+  ; d0 = bitplane, d1 = x1, d2 = y1, d3 = x2, d4 = y2, d5 = bytes per row
+  MOVEM.l d2-d7,-(a7)
+  LEA $DFF000,a1
+  MOVEA.l d0,a0
+
+  ; dx, dy
+  MOVE.w d3,d6
+  SUB.w d1,d6                 ; d6 = dx = x2 - x1
+  SUB.w d2,d4                 ; d4 = dy = y2 - y1
+
+  ; start address = plane + y1 * bpr + (x1 / 16) * 2
+  MULU d5,d2
+  ADDA.l d2,a0
+  MOVE.w d1,d2
+  LSR.w #4,d2
+  ADD.w d2,d2
+  ADDA.w d2,a0
+
+  ; BLTCON0 = (x1 AND 15) << 12 | USEA USEC USED | minterm $CA (OR)
+  MOVE.w d1,d0
+  AND.w #15,d0
+  ROR.w #4,d0
+  OR.w #$0BCA,d0
+
+  ; absolute values, remember signs in d3: bit0 = dx<0, bit1 = dy<0
+  MOVEQ #0,d3
+  TST.w d6
+  BPL bl_dxpos
+  NEG.w d6
+  ADDQ.w #1,d3
+bl_dxpos:
+  TST.w d4
+  BPL bl_dypos
+  NEG.w d4
+  ADDQ.w #2,d3
+bl_dypos:
+
+  ; octant -> BLTCON1 bits: SUD=16 SUL=8 AUL=4, LINE=1
+  CMP.w d4,d6
+  BGE bl_xmajor
+
+  ; y major: always step up/down, sometimes left/right
+  EXG d4,d6                   ; d6 = dmax (|dy|), d4 = dmin (|dx|)
+  MOVEQ #1,d7
+  BTST #1,d3
+  BEQ bl_y1
+  OR.w #4,d7                  ; AUL: always up
+bl_y1:
+  BTST #0,d3
+  BEQ bl_octok
+  OR.w #8,d7                  ; SUL: sometimes left
+  BRA bl_octok
+
+bl_xmajor:
+  ; x major: always step left/right, sometimes up/down
+  ; d6 = dmax (|dx|), d4 = dmin (|dy|)
+  MOVEQ #17,d7                ; SUD + LINE
+  BTST #0,d3
+  BEQ bl_x1
+  OR.w #4,d7                  ; AUL: always left
+bl_x1:
+  BTST #1,d3
+  BEQ bl_octok
+  OR.w #8,d7                  ; SUL: sometimes up
+
+bl_octok:
+  LSL.w #2,d4                 ; d4 = 4*dmin            -> BLTBMOD
+  ADD.w d6,d6                 ; d6 = 2*dmax
+  MOVE.w d4,d2
+  SUB.w d6,d2                 ; d2 = 4*dmin - 2*dmax   -> BLTAPTL
+  BPL bl_nosign
+  OR.w #$40,d7                ; SIGN
+bl_nosign:
+  MOVE.w d4,d3
+  SUB.w d6,d3
+  SUB.w d6,d3                 ; d3 = 4*dmin - 4*dmax   -> BLTAMOD
+  LSL.w #5,d6
+  ADD.w #66,d6                ; d6 = (dmax+1) << 6 | 2 -> BLTSIZE
+  EXT.l d2
+
+bl_wait:
+  BTST #6,2(a1)
+  BNE bl_wait
+
+  MOVE.w d0,$40(a1)           ; BLTCON0
+  MOVE.w d7,$42(a1)           ; BLTCON1
+  MOVE.l a0,$48(a1)           ; BLTCPT
+  MOVE.l a0,$54(a1)           ; BLTDPT
+  MOVE.l d2,$50(a1)           ; BLTAPT
+  MOVE.w d4,$62(a1)           ; BLTBMOD
+  MOVE.w d3,$64(a1)           ; BLTAMOD
+  MOVE.w d6,$58(a1)           ; BLTSIZE: go!
+
+  MOVEM.l (a7)+,d2-d7
+  AsmExit
+End Statement
+
+; Draw one fill outline into one bitplane:
+;  - XOR minterm, one-dot-per-line mode (exactly 1 pixel per row)
+;  - always drawn top to bottom, so the same edge drawn twice
+;    gives exactly the same pixels (and cancels)
+;  - the top pixel is pre-inverted by the CPU, so the blitter
+;    leaves it unchanged: at a vertex only the edge ending there
+;    sets a pixel, the edge starting there does not
+;  - horizontal edges are skipped (no row crossings)
+Statement FillLine{plane.l, x1.l, y1.l, x2.l, y2.l, bpr.l}
+  ; d0 = bitplane, d1 = x1, d2 = y1, d3 = x2, d4 = y2, d5 = bytes per row
+  MOVEM.l d2-d7/a2,-(a7)
+  LEA $DFF000,a1
+
+  CMP.w d2,d4
+  BEQ fl_done                 ; horizontal: nothing to draw
+  BGT fl_down                 ; already top to bottom
+  EXG d1,d3
+  EXG d2,d4
+fl_down:
+  MOVEA.l d0,a0
+
+  MOVE.w d3,d6
+  SUB.w d1,d6                 ; d6 = dx (any sign)
+  SUB.w d2,d4                 ; d4 = dy (> 0)
+
+  ; row address
+  MULU d5,d2
+  ADDA.l d2,a0
+  ; first pixel: byte x1/8, bit 7 - (x1 AND 7)
+  MOVE.w d1,d2
+  LSR.w #3,d2
+  LEA 0(a0,d2.w),a2           ; a2 = byte of the first pixel
+  MOVE.w d1,d5
+  NOT.w d5                    ; BCHG uses the low 3 bits: 7 - (x1 AND 7)
+  AND.w #$FFFE,d2
+  ADDA.w d2,a0                ; a0 = word of the first pixel
+
+  ; BLTCON0 = (x1 AND 15) << 12 | USEA USEC USED | minterm $4A (XOR)
+  MOVE.w d1,d0
+  AND.w #15,d0
+  ROR.w #4,d0
+  OR.w #$0B4A,d0
+
+  ; |dx|, remember sign in d3
+  MOVEQ #0,d3
+  TST.w d6
+  BPL fl_dxpos
+  NEG.w d6
+  MOVEQ #1,d3
+fl_dxpos:
+
+  ; octant: dy is always positive here
+  CMP.w d4,d6
+  BGE fl_xmajor
+
+  ; y major: always down, sometimes left/right
+  EXG d4,d6                   ; d6 = dmax (dy), d4 = dmin (|dx|)
+  MOVEQ #3,d7                 ; SING + LINE
+  TST.w d3
+  BEQ fl_octok
+  OR.w #8,d7                  ; SUL: sometimes left
+  BRA fl_octok
+
+fl_xmajor:
+  ; x major: always left/right, sometimes down
+  MOVEQ #19,d7                ; SUD + SING + LINE
+  TST.w d3
+  BEQ fl_octok
+  OR.w #4,d7                  ; AUL: always left
+
+fl_octok:
+  LSL.w #2,d4                 ; d4 = 4*dmin            -> BLTBMOD
+  ADD.w d6,d6                 ; d6 = 2*dmax
+  MOVE.w d4,d2
+  SUB.w d6,d2                 ; d2 = 4*dmin - 2*dmax   -> BLTAPTL
+  BPL fl_nosign
+  OR.w #$40,d7                ; SIGN
+fl_nosign:
+  MOVE.w d4,d3
+  SUB.w d6,d3
+  SUB.w d6,d3                 ; d3 = 4*dmin - 4*dmax   -> BLTAMOD
+  LSL.w #5,d6
+  ADD.w #66,d6                ; d6 = (dmax+1) << 6 | 2 -> BLTSIZE
+  EXT.l d2
+
+  BTST #6,2(a1)
+fl_wait:
+  BTST #6,2(a1)
+  BNE fl_wait
+
+  BCHG d5,(a2)                ; pre-invert first pixel (blitter is idle)
+
+  MOVE.w d0,$40(a1)           ; BLTCON0
+  MOVE.w d7,$42(a1)           ; BLTCON1
+  MOVE.l a0,$48(a1)           ; BLTCPT
+  MOVE.l a0,$54(a1)           ; BLTDPT
+  MOVE.l d2,$50(a1)           ; BLTAPT
+  MOVE.w d4,$62(a1)           ; BLTBMOD
+  MOVE.w d3,$64(a1)           ; BLTAMOD
+  MOVE.w d6,$58(a1)           ; BLTSIZE: go!
+
+fl_done:
+  MOVEM.l (a7)+,d2-d7/a2
+  AsmExit
+End Statement
+
+; ---------------------------------------------------------------
+; Rotate + project vertices (16 bit maths: MULS.w / DIVS.w)
+;
+; tr.w() layout (word offsets in brackets):
+;   0..8   matrix m11 m12 m13 m21 m22 m23 m31 m32 m33   (0..16)
+;   9..12  xmin xmax ymin ymax - in: start values, out: bbox (18..24)
+;   13..16 #DIST #FOV #CX #CY                               (26..32)
+; vertices: x,y,z words per vertex. sx/sy/pz: long arrays.
+; Same results as the Basic version (ASR and DIVS both round
+; like Blitz' ASR and /).
+; a6 is used as an extra pointer (saved and restored).
+; ---------------------------------------------------------------
+Statement ATransform{trp.l, vp.l, sxp.l, syp.l, pzp.l, n.l}
+  ; d0 = tr(), d1 = vertices, d2 = sx(), d3 = sy(), d4 = pz(), d5 = count
+  MOVEM.l d2-d7/a2-a3/a6,-(a7)
+  MOVEA.l d0,a0
+  MOVEA.l d1,a1
+  MOVEA.l d2,a2
+  MOVEA.l d3,a3
+  MOVEA.l d4,a6
+  SUBQ.w #1,d5                ; DBRA counter
+  MOVEQ #14,d7                ; fixed point shift
+
+at_loop:
+  MOVEM.w (a1)+,d0-d2         ; x, y, z (sign extended)
+
+  ; rz = (m31*x + m32*y + m33*z) ASR 14 + DIST
+  MOVE.w 12(a0),d3
+  MULS.w d0,d3
+  MOVE.w 14(a0),d4
+  MULS.w d1,d4
+  ADD.l d4,d3
+  MOVE.w 16(a0),d4
+  MULS.w d2,d4
+  ADD.l d4,d3
+  ASR.l d7,d3
+  ADD.w 26(a0),d3
+  EXT.l d3
+  MOVE.l d3,(a6)+             ; pz
+
+  ; x = CX + ((m11*x + m12*y + m13*z) ASR 14) * FOV / rz
+  MOVE.w (a0),d4
+  MULS.w d0,d4
+  MOVE.w 2(a0),d6
+  MULS.w d1,d6
+  ADD.l d6,d4
+  MOVE.w 4(a0),d6
+  MULS.w d2,d6
+  ADD.l d6,d4
+  ASR.l d7,d4
+  MULS.w 28(a0),d4
+  DIVS.w d3,d4                ; quotient in the low word
+  ADD.w 30(a0),d4
+  EXT.l d4
+  MOVE.l d4,(a2)+             ; sx
+  CMP.w 18(a0),d4
+  BGE at_x1
+  MOVE.w d4,18(a0)            ; new xmin
+at_x1:
+  CMP.w 20(a0),d4
+  BLE at_x2
+  MOVE.w d4,20(a0)            ; new xmax
+at_x2:
+
+  ; y = CY + ((m21*x + m22*y + m23*z) ASR 14) * FOV / rz
+  MOVE.w 6(a0),d4
+  MULS.w d0,d4
+  MOVE.w 8(a0),d6
+  MULS.w d1,d6
+  ADD.l d6,d4
+  MOVE.w 10(a0),d6
+  MULS.w d2,d6
+  ADD.l d6,d4
+  ASR.l d7,d4
+  MULS.w 28(a0),d4
+  DIVS.w d3,d4
+  ADD.w 32(a0),d4
+  EXT.l d4
+  MOVE.l d4,(a3)+             ; sy
+  CMP.w 22(a0),d4
+  BGE at_y1
+  MOVE.w d4,22(a0)            ; new ymin
+at_y1:
+  CMP.w 24(a0),d4
+  BLE at_y2
+  MOVE.w d4,24(a0)            ; new ymax
+at_y2:
+
+  DBRA d5,at_loop
+
+  MOVEM.l (a7)+,d2-d7/a2-a3/a6
+  AsmExit
+End Statement
+
+; ---------------------------------------------------------------
+; Sine table (cos read via offset, so table is 1.25 circles long)
+; ---------------------------------------------------------------
+Dim sn.w(#SINES + #COSOFF)
+For i = 0 To #SINES + #COSOFF
+  sn(i) = Sin(i * 2 * Pi / #SINES) * 16384
+Next
+
+; ---------------------------------------------------------------
+; Object data
+; ---------------------------------------------------------------
+Dim vx(7), vy(7), vz(7)      ; model vertices
+Dim sx(7), sy(7), pz(7)      ; projected screen x/y and depth
+Dim e1(11), e2(11)           ; edge list (vertex index pairs)
+Dim ev(11)                   ; edge visible this frame? (wireframe)
+Dim ep(11)                   ; edge plane bits this frame (fill)
+Dim fv(5,3)                  ; faces: 4 vertex indices each
+Dim fe(5,3)                  ; faces: 4 edge indices each (built below)
+Dim fc(5)                    ; face colour 1..3
+
+Restore cubeverts
+For i = 0 To 7
+  Read vx(i), vy(i), vz(i)
+  vx(i) = vx(i) * #SIZE
+  vy(i) = vy(i) * #SIZE
+  vz(i) = vz(i) * #SIZE
+Next
+
+; packed copy for ATransform: x,y,z words per vertex
+Dim vw.w(23)
+For i = 0 To 7
+  vw(i * 3) = vx(i) : vw(i * 3 + 1) = vy(i) : vw(i * 3 + 2) = vz(i)
+Next
+
+; matrix, bbox and projection constants for ATransform (see there)
+Dim tr.w(16)
+tr(13) = #DIST : tr(14) = #FOV : tr(15) = #CX : tr(16) = #CY
+
+Restore cubeedges
+For i = 0 To 11
+  Read e1(i), e2(i)
+Next
+
+; Faces are listed clockwise as seen from outside (screen y points
+; down), so a face is visible when its projected winding is clockwise.
+Restore cubefaces
+For f = 0 To 5
+  Read fv(f,0), fv(f,1), fv(f,2), fv(f,3), fc(f)
+Next
+
+; Find the edge index for every side of every face, so the main loop
+; only has to set flags.
+For f = 0 To 5
+  For k = 0 To 3
+    a = fv(f, k)
+    b = fv(f, (k + 1) AND 3)
+    For e = 0 To 11
+      If e1(e) = a AND e2(e) = b Then fe(f, k) = e
+      If e1(e) = b AND e2(e) = a Then fe(f, k) = e
+    Next
+  Next
+Next
+
+; ---------------------------------------------------------------
+; Display: 320x256, 2 bitplanes, double buffered
+; ---------------------------------------------------------------
+BitMap 0, #WIDTH, #HEIGHT, 2
+BitMap 1, #WIDTH, #HEIGHT, 2
+Use BitMap 0 : Cls
+Use BitMap 1 : Cls
+
+; bitplane pointers (Blitz bitmaps start with an OS BitMap struct,
+; the plane pointers are at offset 8)
+Dim pl0(1), pl1(1)
+For i = 0 To 1
+  pl0(i) = Peek.l(Addr BitMap(i) + 8)
+  pl1(i) = Peek.l(Addr BitMap(i) + 12)
+Next
+
+; bounding box drawn into each buffer (to clear it next time)
+Dim bwl(1), btop(1), bwords(1), bheight(1)
+
+; ---------------------------------------------------------------
+; Shade table: index 0..#SHADES = face turned away .. facing the light
+;   ambient + diffuse * base colour, plus a small highlight
+; ---------------------------------------------------------------
+Dim shr.w(#SHADES), shg.w(#SHADES), shb.w(#SHADES)
+
+baser.f = 0.35 : baseg.f = 0.60 : baseb.f = 1.00    ; base colour
+amb.f   = 0.12                                      ; ambient light
+spec.f  = 0.55                                      ; highlight strength
+
+For i = 0 To #SHADES
+  d.f  = i                                          ; float first, so the
+  d    = d / #SHADES                                ; division is not integer
+  df.f = amb + (1 - amb) * d                        ; diffuse
+  sp.f = spec * d ^ 24                              ; highlight
+  r.f = (df * baser + sp) * 255
+  g.f = (df * baseg + sp) * 255
+  bv.f = (df * baseb + sp) * 255
+  If r > 255 Then r = 255
+  If g > 255 Then g = 255
+  If bv > 255 Then bv = 255
+  shr(i) = r : shg(i) = g : shb(i) = bv
+Next
+
+; fixed colours (wireframe depth cueing, or #SHADE = 0)
+Dim fxr(3), fxg(3), fxb(3)
+fxr(1) =  20 : fxg(1) =  60 : fxb(1) = 110      ; dark
+fxr(2) =  60 : fxg(2) = 150 : fxb(2) = 210      ; middle
+fxr(3) = 200 : fxg(3) = 255 : fxb(3) = 255      ; bright
+
+; colours 1..3 that belong to the picture in each buffer
+Dim pr(1,3), pg(1,3), pb(1,3)
+For i = 0 To 1
+  For k = 1 To 3
+    pr(i,k) = fxr(k) : pg(i,k) = fxg(k) : pb(i,k) = fxb(k)
+  Next
+Next
+
+VWait 20
+BLITZ
+
+InitCopList 0, 44, #HEIGHT, $10002, 8, 4, 0
+InitPalette 0, 4
+AGAPalRGB 0, 0,   0,   0,  24      ; background
+For k = 1 To 3
+  AGAPalRGB 0, k, fxr(k), fxg(k), fxb(k)
+Next
+
+CreateDisplay 0
+DisplayPalette 0, 0
+DisplayBitMap 0, 0
+
+db = 1                             ; buffer we draw into
+ax = 0 : ay = 0 : az = 0           ; rotation angles (0..1023)
+fillmode = 1                       ; 1 = filled, 0 = wireframe
+oldmb = 0
+
+; ---------------------------------------------------------------
+; Main loop
+; ---------------------------------------------------------------
+While (Joyb(0) AND 1) = 0
+
+  ; right mouse button toggles fill / wireframe
+  mb = Joyb(0)
+  If (mb AND 2) <> 0
+    If (oldmb AND 2) = 0 Then fillmode = 1 - fillmode
+  EndIf
+  oldmb = mb
+
+  VWait
+  DisplayBitMap 0, db              ; show what we finished last frame
+  For k = 1 To 3                   ; ... with the colours made for it
+    AGAPalRGB 0, k, pr(db,k), pg(db,k), pb(db,k)
+  Next
+  DisplayPalette 0, 0
+  db = 1 - db
+  Use BitMap db
+  p0 = pl0(db) : p1 = pl1(db)
+
+  t0 = VPos
+
+  ; --- clear what we drew into this buffer 2 frames ago ---
+  ; (the blitter clears while the CPU does the maths below)
+  If bheight(db) > 0
+    BlitClear{p0, bwl(db), btop(db), bwords(db), bheight(db), #BPR}
+    BlitClear{p1, bwl(db), btop(db), bwords(db), bheight(db), #BPR}
+  EndIf
+
+  ; --- advance angles ---
+  ax = (ax + 3) AND #SINMASK
+  ay = (ay + 5) AND #SINMASK
+  az = (az + 2) AND #SINMASK
+
+  sa = sn(ax) : ca = sn(ax + #COSOFF)
+  sb = sn(ay) : cb = sn(ay + #COSOFF)
+  sc = sn(az) : cc = sn(az + #COSOFF)
+
+  ; --- rotation matrix  R = Rz * Ry * Rx  (fixed point) ---
+  sbsa = (sb * sa) ASR #FIX
+  sbca = (sb * ca) ASR #FIX
+
+  m11 = (cc * cb) ASR #FIX
+  m12 = (cc * sbsa - sc * ca) ASR #FIX
+  m13 = (cc * sbca + sc * sa) ASR #FIX
+
+  m21 = (sc * cb) ASR #FIX
+  m22 = (sc * sbsa + cc * ca) ASR #FIX
+  m23 = (sc * sbca - cc * sa) ASR #FIX
+
+  m31 = -sb
+  m32 = (cb * sa) ASR #FIX
+  m33 = (cb * ca) ASR #FIX
+
+  ; --- colours 1..3 for this buffer ---
+  doshade = 0
+  If #SHADE
+    If fillmode Then doshade = 1
+  EndIf
+
+  If doshade
+    ; z of the rotated face normals = 3rd matrix row.
+    ; Only one face per axis can be visible, so the sign does not matter.
+    n = m33 : If n < 0 Then n = -n                  ; z faces -> colour 1
+    n = n ASR 8
+    pr(db,1) = shr(n) : pg(db,1) = shg(n) : pb(db,1) = shb(n)
+
+    n = m32 : If n < 0 Then n = -n                  ; y faces -> colour 2
+    n = n ASR 8
+    pr(db,2) = shr(n) : pg(db,2) = shg(n) : pb(db,2) = shb(n)
+
+    n = m31 : If n < 0 Then n = -n                  ; x faces -> colour 3
+    n = n ASR 8
+    pr(db,3) = shr(n) : pg(db,3) = shg(n) : pb(db,3) = shb(n)
+  Else
+    For k = 1 To 3
+      pr(db,k) = fxr(k) : pg(db,k) = fxg(k) : pb(db,k) = fxb(k)
+    Next
+  EndIf
+
+  ; --- rotate + project vertices, track bounding box (asm) ---
+  tr(0) = m11 : tr(1) = m12 : tr(2) = m13
+  tr(3) = m21 : tr(4) = m22 : tr(5) = m23
+  tr(6) = m31 : tr(7) = m32 : tr(8) = m33
+  tr(9) = #WIDTH : tr(10) = 0 : tr(11) = #HEIGHT : tr(12) = 0
+
+  ATransform{&tr(0), &vw(0), &sx(0), &sy(0), &pz(0), 8}
+
+  xmin = tr(9) : xmax = tr(10) : ymin = tr(11) : ymax = tr(12)
+
+  ; never let the blitter touch memory outside the bitmap
+  If xmin < 0 Then xmin = 0
+  If ymin < 0 Then ymin = 0
+  If xmax > #WIDTH - 1 Then xmax = #WIDTH - 1
+  If ymax > #HEIGHT - 1 Then ymax = #HEIGHT - 1
+
+  wl = xmin ASR 4
+  fwords = (xmax ASR 4) - wl + 1
+  fheight = ymax - ymin + 1
+
+  bwl(db) = wl : btop(db) = ymin
+  bwords(db) = fwords : bheight(db) = fheight
+
+  ; --- back face culling ---
+  ;  ev(): edge belongs to a visible face (wireframe)
+  ;  ep(): XOR of the colours of the visible faces using the edge,
+  ;        i.e. the bitplanes in which the edge is a colour boundary
+  For i = 0 To 11 : ev(i) = 0 : ep(i) = 0 : Next
+
+  For f = 0 To 5
+    v0 = fv(f,0) : v1 = fv(f,1) : v2 = fv(f,2)
+    ; z component of the 2D cross product (v1-v0) x (v2-v0)
+    cr = (sx(v1) - sx(v0)) * (sy(v2) - sy(v0)) - (sy(v1) - sy(v0)) * (sx(v2) - sx(v0))
+    If cr > 0
+      c = fc(f)
+      For k = 0 To 3
+        e = fe(f,k)
+        ev(e) = 1
+        ep(e) = (ep(e) OR c) - (ep(e) AND c)    ; ep = ep XOR c
+      Next
+    EndIf
+  Next
+
+  t1 = VPos
+
+  BlitLineInit{#BPR}
+
+  If fillmode
+    ; --- outlines for the fill ---
+    For i = 0 To 11
+      c = ep(i)
+      If c
+        a = e1(i) : b = e2(i)
+        If c AND 1 Then FillLine{p0, sx(a), sy(a), sx(b), sy(b), #BPR}
+        If c AND 2 Then FillLine{p1, sx(a), sy(a), sx(b), sy(b), #BPR}
+      EndIf
+    Next
+
+    ; --- one fill per bitplane ---
+    BlitFill{p0, wl, ymin, fwords, fheight, #BPR}
+    BlitFill{p1, wl, ymin, fwords, fheight, #BPR}
+  Else
+    ; --- hidden line wireframe, colour by depth ---
+    For i = 0 To 11
+      If ev(i)
+        a = e1(i) : b = e2(i)
+        zz = pz(a) + pz(b)         ; 2 * average depth
+
+        col = 1
+        If zz < #DIST * 2 + 40 Then col = 2
+        If zz < #DIST * 2 - 40 Then col = 3
+
+        If col AND 1 Then BlitLine{p0, sx(a), sy(a), sx(b), sy(b), #BPR}
+        If col AND 2 Then BlitLine{p1, sx(a), sy(a), sx(b), sy(b), #BPR}
+      EndIf
+    Next
+  EndIf
+
+  ; wait for the last blit, so the timing is fair
+  BlitWait{}
+
+  t2 = VPos
+
+  If #SHOWTIME
+    tm = t1 - t0 : If tm < 0 Then tm = tm + 313
+    td = t2 - t1 : If td < 0 Then td = td + 313
+    ; clear the text area (it is outside the cube's bounding box)
+    BlitClear{p0, 0, 0, 8, 20, #BPR}
+    BlitClear{p1, 0, 0, 8, 20, #BPR}
+    BlitWait{}
+    BitMapOutput db
+    Locate 1, 1
+    If fillmode
+      Print "FILL", tm, " ", td
+    Else
+      Print "WIRE", tm, " ", td
+    EndIf
+  EndIf
+
+Wend
+
+End
+
+; ---------------------------------------------------------------
+; Data
+; ---------------------------------------------------------------
+.cubeverts
+Data.l -1, -1, -1
+Data.l  1, -1, -1
+Data.l  1,  1, -1
+Data.l -1,  1, -1
+Data.l -1, -1,  1
+Data.l  1, -1,  1
+Data.l  1,  1,  1
+Data.l -1,  1,  1
+
+.cubeedges
+Data.l 0, 1,  1, 2,  2, 3,  3, 0     ; back face
+Data.l 4, 5,  5, 6,  6, 7,  7, 4     ; front face
+Data.l 0, 4,  1, 5,  2, 6,  3, 7     ; connecting edges
+
+; 4 vertices (clockwise from outside) + colour.
+; Opposite faces share a colour: they are never visible together.
+.cubefaces
+Data.l 0, 1, 2, 3,  1               ; z = -1
+Data.l 4, 7, 6, 5,  1               ; z = +1
+Data.l 0, 4, 5, 1,  2               ; y = -1
+Data.l 3, 2, 6, 7,  2               ; y = +1
+Data.l 0, 3, 7, 4,  3               ; x = -1
+Data.l 1, 5, 6, 2,  3               ; x = +1

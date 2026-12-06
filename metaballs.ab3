@@ -1,0 +1,603 @@
+; XTRA
+; Embedded .xtra Header
+; 
+; General Info
+; -------------------------------------------------------
+; ExePath         = "RAM:"
+; ExeFile         = "Prog.exe"
+; CreateIcon      = 0
+; Residents       = ""
+; 
+; Compiler
+; -------------------------------------------------------
+; StringBuffer    = 10240
+; MakeSmallest    = 0
+; FuncOptimize    = 0
+; Version         = 0.0.0
+; NumberOfBuilds  = 0
+; 
+; Debugger
+; -------------------------------------------------------
+; CliArgs         = ""
+; StackSize       = 32768
+; RuntimeDebug    = 1
+; DebugInfo       = 0
+; CreateDbgFile   = 0
+; OverflowCheck   = 1
+; AssemblerCheck  = 0
+; InterruptCheck  = 1
+; AutoRun         = 1
+; 
+; Editor
+; -------------------------------------------------------
+; CursorLine      = 1
+; CursorColumn    = 1
+; LabelSearch     = ""
+; LabelRemark     = 0
+; LabelAll        = 0
+; LabelCase       = 0
+; LabelPosition   = 0
+; 
+; Blitz Objects
+; -------------------------------------------------------
+; Max File        = 5
+; Max GadgetList  = 5
+; Max Shape       = 100
+; Max MenuList    = 5
+; Max IntuiFont   = 5
+; Max BlitzFont   = 4
+; Max Bank        = 5
+; Max GTList      = 20
+; Max IconInfo    = 1
+; Max MUIObject   = 50
+; Max AsyncReq    = 4
+; Max GTMenuList  = 5
+; Max Console     = 5
+; Max TCPSock     = 5
+; Max Tape        = 5
+; Max TagList     = 5
+; Max Database    = 16
+; Max BitMap      = 10
+; Max Screen      = 5
+; Max Palette     = 32
+; Max Window      = 20
+; Max Sound       = 10
+; Max MedModule   = 8
+; Max Buffer      = 10
+; Max Queue       = 10
+; Max Sprite      = 20
+; Max Module      = 5
+; Max Slice       = 10
+; Max CopList     = 10
+; Max PTModule    = 5
+; Max Anim        = 10
+; Max NChunky     = 50
+; Max Chunky      = 20
+; Max Stencil     = 5
+; Max XBSound     = 10
+; Max Page        = 4
+; /XTRA
+; ---------------------------------------------------------------
+; Metaballs - AmiBlitz 3
+;
+;  Each ball is a field: 1 at its centre, falling to exactly 0 at
+;  its influence radius R:   f(d) = (1 - d^2/R^2)^2
+;  The fields are added up, the blob is where the sum >= #THRESH.
+;  Apart, the balls are circles (radius about 0.67 R); close
+;  together the fields add up in between: they connect, stretch
+;  and snap apart again.
+;
+;  - field sampled on a grid of 8x8 pixels (41 x 33 points),
+;    only where a ball can reach. No multiplications per point:
+;    per ball and frame, dx^2/R^2 per grid column and dy^2/R^2
+;    per grid row are precalculated, a point is then
+;    falloff(xs(c) + ys(r))
+;  - marching squares: every grid cell with corners inside and
+;    outside gives 1 or 2 line pieces, ends interpolated on the
+;    cell sides
+;  - the pieces are XOR drawn (one dot per line) and filled with
+;    ONE blitter fill, exactly like the cube faces.
+;    A crossing point is always calculated the same way (from the
+;    left/top grid point), so neighbouring cells share it exactly
+;    and the fill can't leak.
+;  - 1 bitplane, double buffered, only the old bounding box cleared
+;
+;  Left mouse button exits.
+;  Top left shows raster lines used:  field+marching  fill
+; ---------------------------------------------------------------
+WBStartup
+
+DEFTYPE .l
+
+#SINES    = 1024          ; entries per full circle
+#SINMASK  = #SINES - 1
+#COSOFF   = #SINES / 4
+
+#WIDTH    = 320
+#HEIGHT   = 256
+#BPR      = #WIDTH / 8
+
+#GS       = 4             ; grid size in pixels
+#GW       = #WIDTH / #GS  ; 40 cells -> grid points 0..40
+#GH       = #HEIGHT / #GS ; 32 cells -> grid points 0..32
+
+#FONE     = 1024          ; field value 1.0
+#THRESH   = 307           ; blob edge at field 0.3
+
+#NB       = 3             ; number of balls
+
+#SHOWTIME = 1
+
+; ---------------------------------------------------------------
+; Blitter routines (inline 68000 asm, from cube.ab3)
+;
+; Blitz passes statement parameters in d0..d5.
+; Every routine waits for the blitter before touching registers,
+; and returns right after starting its blit.
+; ---------------------------------------------------------------
+
+; Wait until the blitter is idle.
+Statement BlitWait{}
+  LEA $DFF000,a1
+  BTST #6,2(a1)               ; dummy read (old Agnus quirk)
+bw_wait:
+  BTST #6,2(a1)               ; DMACONR bit 14: BBUSY
+  BNE bw_wait
+  AsmExit
+End Statement
+
+; Clear a rectangle of one bitplane.
+;   wl = first word column, fwords = width in words
+Statement BlitClear{plane.l, wl.l, ytop.l, nwords.l, nrows.l, bpr.l}
+  ; d0 = plane, d1 = wl, d2 = ytop, d3 = nwords, d4 = nrows, d5 = bpr
+  MOVEM.l d2-d7,-(a7)
+  LEA $DFF000,a1
+  MOVEA.l d0,a0
+  MULU d5,d2
+  ADDA.l d2,a0                ; + ytop * bpr
+  ADD.w d1,d1
+  ADDA.w d1,a0                ; + wl * 2
+  MOVE.w d3,d6
+  ADD.w d6,d6
+  SUB.w d6,d5                 ; d5 = modulo = bpr - words*2
+  LSL.w #6,d4
+  OR.w d3,d4                  ; d4 = BLTSIZE
+  BTST #6,2(a1)
+bc_wait:
+  BTST #6,2(a1)
+  BNE bc_wait
+  MOVE.l #$01000000,$40(a1)   ; BLTCON0: USED only, minterm 0 / BLTCON1: 0
+  MOVE.l a0,$54(a1)           ; BLTDPT
+  MOVE.w d5,$66(a1)           ; BLTDMOD
+  MOVE.w d4,$58(a1)           ; BLTSIZE: go!
+  MOVEM.l (a7)+,d2-d7
+  AsmExit
+End Statement
+
+; Fill a rectangle of one bitplane (descending, exclusive fill).
+Statement BlitFill{plane.l, wl.l, ytop.l, nwords.l, nrows.l, bpr.l}
+  ; d0 = plane, d1 = wl, d2 = ytop, d3 = nwords, d4 = nrows, d5 = bpr
+  MOVEM.l d2-d7,-(a7)
+  LEA $DFF000,a1
+  MOVEA.l d0,a0
+  ; descending mode starts at the last word of the last row
+  MOVE.w d2,d6
+  ADD.w d4,d6
+  SUBQ.w #1,d6                ; bottom row
+  MULU d5,d6
+  ADDA.l d6,a0
+  MOVE.w d1,d6
+  ADD.w d3,d6
+  SUBQ.w #1,d6                ; last word column
+  ADD.w d6,d6
+  ADDA.w d6,a0
+  MOVE.w d3,d6
+  ADD.w d6,d6
+  SUB.w d6,d5                 ; d5 = modulo = bpr - words*2
+  LSL.w #6,d4
+  OR.w d3,d4                  ; d4 = BLTSIZE
+  BTST #6,2(a1)
+bf_wait:
+  BTST #6,2(a1)
+  BNE bf_wait
+  MOVE.l #$09F00012,$40(a1)   ; BLTCON0: USEA USED, D=A / BLTCON1: EFE DESC
+  MOVE.l #$FFFFFFFF,$44(a1)   ; BLTAFWM + BLTALWM
+  MOVE.l a0,$50(a1)           ; BLTAPT
+  MOVE.l a0,$54(a1)           ; BLTDPT
+  MOVE.w d5,$64(a1)           ; BLTAMOD
+  MOVE.w d5,$66(a1)           ; BLTDMOD
+  MOVE.w d4,$58(a1)           ; BLTSIZE: go!
+  MOVEM.l (a7)+,d2-d7
+  AsmExit
+End Statement
+
+; Set the registers that are the same for every line.
+; Call once per frame before the first BlitLine / FillLine
+; (clear, fill and Blitz' own blits change them).
+Statement BlitLineInit{bpr.l}
+  ; d0 = bytes per row
+  LEA $DFF000,a1
+  BTST #6,2(a1)
+bi_wait:
+  BTST #6,2(a1)
+  BNE bi_wait
+  MOVE.w #$8000,$74(a1)       ; BLTADAT: single pixel
+  MOVE.w #$FFFF,$72(a1)       ; BLTBDAT: solid line pattern
+  MOVE.l #$FFFFFFFF,$44(a1)   ; BLTAFWM + BLTALWM
+  MOVE.w d0,$60(a1)           ; BLTCMOD
+  MOVE.w d0,$66(a1)           ; BLTDMOD
+  AsmExit
+End Statement
+
+; Draw one fill outline into one bitplane:
+;  - XOR minterm, one-dot-per-line mode (exactly 1 pixel per row)
+;  - always drawn top to bottom, so the same edge drawn twice
+;    gives exactly the same pixels (and cancels)
+;  - the top pixel is pre-inverted by the CPU, so the blitter
+;    leaves it unchanged: at a vertex only the edge ending there
+;    sets a pixel, the edge starting there does not
+;  - horizontal edges are skipped (no row crossings)
+Statement FillLine{plane.l, x1.l, y1.l, x2.l, y2.l, bpr.l}
+  ; d0 = bitplane, d1 = x1, d2 = y1, d3 = x2, d4 = y2, d5 = bytes per row
+  MOVEM.l d2-d7/a2,-(a7)
+  LEA $DFF000,a1
+
+  CMP.w d2,d4
+  BEQ fl_done                 ; horizontal: nothing to draw
+  BGT fl_down                 ; already top to bottom
+  EXG d1,d3
+  EXG d2,d4
+fl_down:
+  MOVEA.l d0,a0
+
+  MOVE.w d3,d6
+  SUB.w d1,d6                 ; d6 = dx (any sign)
+  SUB.w d2,d4                 ; d4 = dy (> 0)
+
+  ; row address
+  MULU d5,d2
+  ADDA.l d2,a0
+  ; first pixel: byte x1/8, bit 7 - (x1 AND 7)
+  MOVE.w d1,d2
+  LSR.w #3,d2
+  LEA 0(a0,d2.w),a2           ; a2 = byte of the first pixel
+  MOVE.w d1,d5
+  NOT.w d5                    ; BCHG uses the low 3 bits: 7 - (x1 AND 7)
+  AND.w #$FFFE,d2
+  ADDA.w d2,a0                ; a0 = word of the first pixel
+
+  ; BLTCON0 = (x1 AND 15) << 12 | USEA USEC USED | minterm $4A (XOR)
+  MOVE.w d1,d0
+  AND.w #15,d0
+  ROR.w #4,d0
+  OR.w #$0B4A,d0
+
+  ; |dx|, remember sign in d3
+  MOVEQ #0,d3
+  TST.w d6
+  BPL fl_dxpos
+  NEG.w d6
+  MOVEQ #1,d3
+fl_dxpos:
+
+  ; octant: dy is always positive here
+  CMP.w d4,d6
+  BGE fl_xmajor
+
+  ; y major: always down, sometimes left/right
+  EXG d4,d6                   ; d6 = dmax (dy), d4 = dmin (|dx|)
+  MOVEQ #3,d7                 ; SING + LINE
+  TST.w d3
+  BEQ fl_octok
+  OR.w #8,d7                  ; SUL: sometimes left
+  BRA fl_octok
+
+fl_xmajor:
+  ; x major: always left/right, sometimes down
+  MOVEQ #19,d7                ; SUD + SING + LINE
+  TST.w d3
+  BEQ fl_octok
+  OR.w #4,d7                  ; AUL: always left
+
+fl_octok:
+  LSL.w #2,d4                 ; d4 = 4*dmin            -> BLTBMOD
+  ADD.w d6,d6                 ; d6 = 2*dmax
+  MOVE.w d4,d2
+  SUB.w d6,d2                 ; d2 = 4*dmin - 2*dmax   -> BLTAPTL
+  BPL fl_nosign
+  OR.w #$40,d7                ; SIGN
+fl_nosign:
+  MOVE.w d4,d3
+  SUB.w d6,d3
+  SUB.w d6,d3                 ; d3 = 4*dmin - 4*dmax   -> BLTAMOD
+  LSL.w #5,d6
+  ADD.w #66,d6                ; d6 = (dmax+1) << 6 | 2 -> BLTSIZE
+  EXT.l d2
+
+  BTST #6,2(a1)
+fl_wait:
+  BTST #6,2(a1)
+  BNE fl_wait
+
+  BCHG d5,(a2)                ; pre-invert first pixel (blitter is idle)
+
+  MOVE.w d0,$40(a1)           ; BLTCON0
+  MOVE.w d7,$42(a1)           ; BLTCON1
+  MOVE.l a0,$48(a1)           ; BLTCPT
+  MOVE.l a0,$54(a1)           ; BLTDPT
+  MOVE.l d2,$50(a1)           ; BLTAPT
+  MOVE.w d4,$62(a1)           ; BLTBMOD
+  MOVE.w d3,$64(a1)           ; BLTAMOD
+  MOVE.w d6,$58(a1)           ; BLTSIZE: go!
+
+fl_done:
+  MOVEM.l (a7)+,d2-d7/a2
+  AsmExit
+End Statement
+
+; ---------------------------------------------------------------
+; Tables
+; ---------------------------------------------------------------
+Dim sn.w(#SINES + #COSOFF)
+For i = 0 To #SINES + #COSOFF
+  sn(i) = Sin(i * 2 * Pi / #SINES) * 16384
+Next
+
+; falloff by squared distance: index = d^2 / R^2 * 1024
+; (1 - d^2/R^2)^2 * 1024 inside the radius, 0 outside.
+; The table goes up to 4095 so two capped indices can be added.
+Dim falloff.w(4095)
+For i = 0 To 4095
+  If i < 1024
+    u.f = i
+    u = 1 - u / 1024
+    falloff(i) = u * u * #FONE
+  Else
+    falloff(i) = 0
+  EndIf
+Next
+
+; ---------------------------------------------------------------
+; Balls: influence radius, path amplitude x/y, speed x/y, phase.
+; Keep centre +- radius on screen (the grid edge must stay outside
+; every blob, or the outline would not be closed).
+; ---------------------------------------------------------------
+Dim brad(#NB - 1), bax(#NB - 1), bay(#NB - 1)
+Dim bspx(#NB - 1), bspy(#NB - 1), bph(#NB - 1)
+Dim brr(#NB - 1)                 ; R^2
+Dim bcx(#NB - 1), bcy(#NB - 1)   ; centre this frame
+Dim bc0(#NB - 1), bc1(#NB - 1)   ; grid columns the ball reaches
+Dim br0(#NB - 1), br1(#NB - 1)   ; grid rows the ball reaches
+Dim bxs(#NB - 1, #GW)            ; dx^2 / R^2 * 1024 per grid column
+Dim bys(#NB - 1, #GH)            ; dy^2 / R^2 * 1024 per grid row
+
+Restore balls
+For b = 0 To #NB - 1
+  Read brad(b), bax(b), bay(b), bspx(b), bspy(b), bph(b)
+  brr(b) = brad(b) * brad(b)
+Next
+
+Dim fld(#GW, #GH)                ; field at the grid points
+
+; ---------------------------------------------------------------
+; Display: 320x256, 1 bitplane, double buffered
+; ---------------------------------------------------------------
+BitMap 0, #WIDTH, #HEIGHT, 1
+BitMap 1, #WIDTH, #HEIGHT, 1
+Use BitMap 0 : Cls
+Use BitMap 1 : Cls
+
+Dim pl(1)
+For i = 0 To 1
+  pl(i) = Peek.l(Addr BitMap(i) + 8)
+Next
+
+; bounding box drawn into each buffer (to clear it next time)
+Dim bwl(1), btop(1), bwords(1), bheight(1)
+
+VWait 20
+BLITZ
+
+InitCopList 0, 44, #HEIGHT, $10001, 8, 2, 0
+InitPalette 0, 2
+AGAPalRGB 0, 0,  10,  10,  40      ; background
+AGAPalRGB 0, 1, 120, 230, 160      ; blobs
+
+CreateDisplay 0
+DisplayPalette 0, 0
+DisplayBitMap 0, 0
+
+db = 1
+t = 0
+
+; ---------------------------------------------------------------
+; Main loop
+; ---------------------------------------------------------------
+While (Joyb(0) AND 1) = 0
+
+  VWait
+  DisplayBitMap 0, db              ; show what we finished last frame
+  db = 1 - db
+  Use BitMap db
+  p0 = pl(db)
+
+  t0 = VPos
+  t = t + 1
+
+  ; --- clear what we drew into this buffer 2 frames ago ---
+  If bheight(db) > 0
+    BlitClear{p0, bwl(db), btop(db), bwords(db), bheight(db), #BPR}
+  EndIf
+  ; the timing text must be gone before we fill (it would act as
+  ; outline pixels if a blob comes up there)
+  If #SHOWTIME Then BlitClear{p0, 0, 0, 8, 20, #BPR}
+
+  ; --- move the balls, find the grid area each one reaches ---
+  gc0 = #GW : gc1 = 0 : gr0 = #GH : gr1 = 0       ; union of all
+
+  For b = 0 To #NB - 1
+    cx = #WIDTH / 2  + (bax(b) * sn((t * bspx(b) + bph(b)) AND #SINMASK)) ASR 14
+    cy = #HEIGHT / 2 + (bay(b) * sn((t * bspy(b) + bph(b) + #COSOFF) AND #SINMASK)) ASR 14
+    bcx(b) = cx : bcy(b) = cy
+
+    c0 = (cx - brad(b)) / #GS : If c0 < 0 Then c0 = 0
+    c1 = ((cx + brad(b)) / #GS) + 1 : If c1 > #GW Then c1 = #GW
+    r0 = (cy - brad(b)) / #GS : If r0 < 0 Then r0 = 0
+    r1 = ((cy + brad(b)) / #GS) + 1 : If r1 > #GH Then r1 = #GH
+    bc0(b) = c0 : bc1(b) = c1 : br0(b) = r0 : br1(b) = r1
+
+    If c0 < gc0 Then gc0 = c0
+    If c1 > gc1 Then gc1 = c1
+    If r0 < gr0 Then gr0 = r0
+    If r1 > gr1 Then gr1 = r1
+
+    ; squared distances per grid column / row, scaled by 1/R^2
+    For c = c0 To c1
+      d = c * #GS - cx
+      v = (d * d * #FONE) / brr(b)
+      If v > 2047 Then v = 2047
+      bxs(b, c) = v
+    Next
+    For r = r0 To r1
+      d = r * #GS - cy
+      v = (d * d * #FONE) / brr(b)
+      If v > 2047 Then v = 2047
+      bys(b, r) = v
+    Next
+  Next
+
+  ; --- field at the grid points ---
+  For r = gr0 To gr1
+    For c = gc0 To gc1
+      fld(c, r) = 0
+    Next
+  Next
+
+  For b = 0 To #NB - 1
+    For r = br0(b) To br1(b)
+      yv = bys(b, r)
+      For c = bc0(b) To bc1(b)
+        fld(c, r) = fld(c, r) + falloff(bxs(b, c) + yv)
+      Next
+    Next
+  Next
+
+  ; --- bounding box of the area we draw in ---
+  xa = gc0 * #GS : xb = gc1 * #GS : If xb > #WIDTH - 1 Then xb = #WIDTH - 1
+  ya = gr0 * #GS : yb = gr1 * #GS : If yb > #HEIGHT - 1 Then yb = #HEIGHT - 1
+  wl = xa ASR 4
+  fwords = (xb ASR 4) - wl + 1
+  fheight = yb - ya + 1
+  bwl(db) = wl : btop(db) = ya
+  bwords(db) = fwords : bheight(db) = fheight
+
+  BlitLineInit{#BPR}
+
+  ; --- marching squares ---
+  For r = gr0 To gr1 - 1
+    y0 = r * #GS
+    For c = gc0 To gc1 - 1
+      ftl = fld(c, r)     : ftr = fld(c + 1, r)
+      fbl = fld(c, r + 1) : fbr = fld(c + 1, r + 1)
+
+      itl = 0 : If ftl >= #THRESH Then itl = 1
+      itr = 0 : If ftr >= #THRESH Then itr = 1
+      ibl = 0 : If fbl >= #THRESH Then ibl = 1
+      ibr = 0 : If fbr >= #THRESH Then ibr = 1
+      mcase = itl + itr + ibl + ibr
+
+      If mcase > 0 AND mcase < 4
+        x0 = c * #GS
+        np = 0
+
+        ; crossing points on the 4 sides, always interpolated from
+        ; the left / top grid point (shared exactly with the
+        ; neighbour cell)
+        If itl <> itr                                   ; top
+          tx = x0 + (#GS * (#THRESH - ftl)) / (ftr - ftl) : ty = y0
+          np = np + 1
+        EndIf
+        If itr <> ibr                                   ; right
+          rx = x0 + #GS : ry = y0 + (#GS * (#THRESH - ftr)) / (fbr - ftr)
+          np = np + 1
+        EndIf
+        If ibl <> ibr                                   ; bottom
+          bmx = x0 + (#GS * (#THRESH - fbl)) / (fbr - fbl) : bmy = y0 + #GS
+          np = np + 1
+        EndIf
+        If itl <> ibl                                   ; left
+          lx = x0 : ly = y0 + (#GS * (#THRESH - ftl)) / (fbl - ftl)
+          np = np + 1
+        EndIf
+
+        If np = 2
+          ; connect the two crossings, whichever sides they are on
+          If itl <> itr
+            ax1 = tx : ay1 = ty
+            If itr <> ibr
+              ax2 = rx : ay2 = ry
+            Else
+              If ibl <> ibr
+                ax2 = bmx : ay2 = bmy
+              Else
+                ax2 = lx : ay2 = ly
+              EndIf
+            EndIf
+          Else
+            If itr <> ibr
+              ax1 = rx : ay1 = ry
+              If ibl <> ibr
+                ax2 = bmx : ay2 = bmy
+              Else
+                ax2 = lx : ay2 = ly
+              EndIf
+            Else
+              ax1 = bmx : ay1 = bmy : ax2 = lx : ay2 = ly
+            EndIf
+          EndIf
+          FillLine{p0, ax1, ay1, ax2, ay2, #BPR}
+        Else
+          ; saddle (2 diagonal corners inside): the cell centre
+          ; decides whether the inside corners are connected
+          cinside = 0
+          If (ftl + ftr + fbl + fbr) / 4 >= #THRESH Then cinside = 1
+          If itl = cinside
+            FillLine{p0, tx, ty, rx, ry, #BPR}           ; cut off top right
+            FillLine{p0, bmx, bmy, lx, ly, #BPR}           ; and bottom left
+          Else
+            FillLine{p0, tx, ty, lx, ly, #BPR}           ; cut off top left
+            FillLine{p0, rx, ry, bmx, bmy, #BPR}           ; and bottom right
+          EndIf
+        EndIf
+      EndIf
+    Next
+  Next
+
+  t1 = VPos
+
+  ; --- one fill ---
+  BlitFill{p0, wl, ya, fwords, fheight, #BPR}
+  BlitWait{}
+
+  t2 = VPos
+
+  ; If #SHOWTIME
+  ;   tf = t1 - t0 : If tf < 0 Then tf = tf + 313
+  ;   td = t2 - t1 : If td < 0 Then td = td + 313
+  ;   BitMapOutput db
+  ;   Locate 1, 1
+  ;   Print tf, " ", td, "  "
+  ; EndIf
+
+Wend
+
+End
+
+; ---------------------------------------------------------------
+; Data
+; ---------------------------------------------------------------
+; radius, amplitude x, amplitude y, speed x, speed y, phase
+.balls
+Data.l 64,  90,  58,  3,  4,   0
+Data.l 40, 112,  80,  5,  3, 300
+Data.l 50, 112,  90,  1,  2, 120
